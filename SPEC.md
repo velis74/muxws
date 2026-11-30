@@ -790,8 +790,8 @@ not part of this tree.
   missing"*, *"rethrows the import error of an installed but broken dependency unchanged"*;
   `ts/packaging.spec.ts` *"lets each entry point export only the concrete classes its own transports
   own"*, *"keeps node:net as a real import in the build for the unix dial"*.
-  **The platform-`WebSocket` entry point does not satisfy the first sentence; `GAPS.md` lists the
-  deviation.**
+  **The platform-`WebSocket` entry point does not satisfy the first sentence
+  ([backlog item](https://taiga.velis.si/project/velis74-dynamic-forms/us/1460)).**
 
 ### 5.7 `WSM-FRG-` — sizes and fragmentation
 
@@ -993,7 +993,8 @@ These lines are the exact format both reference implementations emit. `frag=` is
 not an index and a total: a receiver does not know how many fragments a payload has, and the format
 is the same in both directions. `bytes=` is on every line, `type=` is padded to six characters, and
 each optional key appears only when the field is set. The two implementations differ in the quoting
-of `reason`: Python uses `repr()`, TypeScript `JSON.stringify` (`GAPS.md`).
+of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
+([backlog item](https://taiga.velis.si/project/velis74-dynamic-forms/us/1461)).
 
 - **WSM-OBS-002** The peer MUST NOT log payload *contents* at any level — application data routinely
   contains secrets.
@@ -1416,4 +1417,5 @@ The grep has three limitations.
 3. Test files are under `muxws/`, `ts/`, `demo/backend_python/`, `demo/backend_node/` and
    `docs/examples/`. Search the whole repository.
 
-Rules without a citing test, and rules whose witness is incomplete, are listed in `GAPS.md`.
+Rules without a citing test, and rules whose witness is incomplete, are user stories in the
+[muxws epic](https://taiga.velis.si/project/velis74-dynamic-forms/epic/1345) of the project backlog.

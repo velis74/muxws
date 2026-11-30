@@ -130,7 +130,8 @@ _ID_ARGUMENT_NAMES = frozenset({"id", "sid", "stream", "stream_id", "streamid"})
 #:   allocates nothing.
 #: - `Stream.__init__` is the library's own constructor and requires a `Peer`; every caller-facing
 #:   route to a `Stream` (`open`, `notify`, `request`, and dispatch to `on_stream`) allocates the id
-#:   itself. GAPS.md lists this deviation from the rule's wording.
+#:   itself. This deviation from the rule's wording is a backlog item:
+#:   https://taiga.velis.si/project/velis74-dynamic-forms/us/1459
 _ID_ARGUMENTS_THAT_ARE_NOT_AN_ALLOCATION = frozenset(
     {
         ("ConnectionLost.__init__", "stream_id"),
