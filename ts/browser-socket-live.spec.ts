@@ -7,9 +7,10 @@
  *
  * Node's global `WebSocket` is a WHATWG implementation with the same API as a browser:
  * `new WebSocket(url, protocols)`, `addEventListener`, `readyState`, `protocol`, `close(code, reason)`.
- * It is not a browser (see GAPS.md). In this file the WebSocket, the server, the handshake and the
- * HTTP 400 refusal are third-party code, so the tests fail if the mock's assumptions about event
- * ordering, `readyState` or subprotocol negotiation are wrong. These tests do not detect mutations of
+ * It is not a browser (https://taiga.velis.si/project/velis74-dynamic-forms/us/1478).
+ * In this file the WebSocket, the server, the handshake and the HTTP 400 refusal are third-party
+ * code, so the tests fail if the mock's assumptions about event ordering, `readyState` or subprotocol
+ * negotiation are wrong. These tests do not detect mutations of
  * this library's own source that the mock spec misses; they check the mock against a real
  * implementation.
  */
