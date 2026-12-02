@@ -7,7 +7,7 @@ below.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.7] - 2026-12-02
+## [0.4.8] - 2026-12-02
 
 ### Changed
 
@@ -262,7 +262,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - First release: the Python package `muxws` and the npm package `muxws`, speaking the `muxws.v1` wire with the
   `json` and `msgpack` codecs.
 
-[0.4.7]: https://github.com/velis74/muxws/compare/v0.4.6...v0.4.7
+[0.4.8]: https://github.com/velis74/muxws/compare/v0.4.6...v0.4.8
 [0.4.6]: https://github.com/velis74/muxws/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/velis74/muxws/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/velis74/muxws/compare/v0.4.3...v0.4.4

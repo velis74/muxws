@@ -48,7 +48,8 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: npm run build
-      - run: npm pack --pack-destination packages/npm
+      # `npm pack` does not create the destination directory.
+      - run: mkdir -p packages/npm && npm pack --pack-destination packages/npm
       - uses: actions/upload-artifact@v7
         with:
           name: python-packages
