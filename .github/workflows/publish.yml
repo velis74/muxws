@@ -105,7 +105,8 @@ jobs:
           fi
           tag=latest
           [ "$PRERELEASE" = true ] && tag=next
-          npm publish "packages/muxws-$VERSION.tgz" --tag "$tag"
+          # The leading `./` makes npm read a file path; `packages/x.tgz` is read as the GitHub repository `packages/x`.
+          npm publish "./packages/muxws-$VERSION.tgz" --tag "$tag"
 
   release:
     needs: [build, pypi, npm]
