@@ -119,8 +119,12 @@ class Stream:
         self._raise_if_not_sendable()
         if self.state is StreamState.HALF_CLOSED_LOCAL:
             raise StreamClosed(f"stream {self.id} already sent end; it cannot send again")
+        sent_a_frame = self._sent_a_frame
         leading = self._leading_headers(headers)
-        self._peer._enqueue(Frame("data", stream=self.id, payload=payload, headers=leading, end=end))
+        frame = Frame("data", stream=self.id, payload=payload, headers=leading, end=end)
+        if end:
+            self._raise_if_unencodable(frame, sent_a_frame)
+        self._peer._enqueue(frame)
         if self._exchange is not None:
             self._exchange.side(self.local).add(payload)
         if end:
@@ -149,10 +153,11 @@ class Stream:
         self._raise_if_not_sendable()
         if self.state is StreamState.HALF_CLOSED_LOCAL:
             raise StreamClosed(f"stream {self.id} already sent end; it cannot end twice")
+        sent_a_frame = self._sent_a_frame
         leading = self._leading_headers(headers)
-        self._peer._enqueue(
-            Frame("data", stream=self.id, payload=payload, headers=leading, end=True, trailers=trailers)
-        )
+        frame = Frame("data", stream=self.id, payload=payload, headers=leading, end=True, trailers=trailers)
+        self._raise_if_unencodable(frame, sent_a_frame)
+        self._peer._enqueue(frame)
         if self._exchange is not None:
             side = self._exchange.side(self.local)
             if payload is not ABSENT:
@@ -194,6 +199,17 @@ class Stream:
         if not self.local:
             self._accept_reply_headers(headers)
         return headers
+
+    def _raise_if_unencodable(self, frame: Frame, sent_a_frame: bool) -> None:
+        """Raise the codec's error for a frame that ends this side, before it is enqueued (WSM-ERR-017).
+
+        The stream stays open and its first frame stays unsent, so the caller can still send.
+        """
+        try:
+            self._peer._codec.encode(frame)
+        except Exception:
+            self._sent_a_frame = sent_a_frame
+            raise
 
     def _raise_if_not_sendable(self) -> None:
         """Raise the stream's reset, or `StreamClosed` after a normal close (WSM-ERR-009).

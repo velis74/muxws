@@ -365,12 +365,14 @@ async def notify(self, payload: Any = None, *, headers: dict[str, Any] | None = 
 
 ### Raises
 
-The exceptions of `open()`, under the same conditions:
+The exceptions of `open()`, under the same conditions, and the codec's error:
 
 - `ConnectionLost` — `is_open` is false (see [`open()`](#peer-open-python)).
 - `ConnectionGoingAway` — a `goaway` has been received or sent, or the ids are exhausted.
 - whatever an open interceptor raises, and `TypeError` for an awaitable it returned or a non-`str`
   key it left (see [`intercept_open()`](#peer-intercept-open-python)).
+- the codec's error for a payload or headers it cannot
+  encode. No stream id is allocated and nothing is sent (WSM-ERR-017).
 
 ### Example
 
@@ -434,8 +436,9 @@ frame and logs it.
 
 Rejects with the errors `open()` throws: `ConnectionLost`, `ConnectionGoingAway`, whatever an open
 interceptor throws, and `TypeError` for a thenable it returned or a symbol key it left (see
-[`interceptOpen()`](#peer-interceptopen-typescript)). `notify` is an `async` method, so these arrive
-as a **rejection**, not as a synchronous throw: `peer.notify(x).catch(...)` catches them, and a
+[`interceptOpen()`](#peer-interceptopen-typescript)), and the codec's error for a payload or headers
+it cannot encode, with no stream id allocated and nothing sent (WSM-ERR-017). `notify` is an `async`
+method, so these arrive as a **rejection**, not as a synchronous throw: `peer.notify(x).catch(...)` catches them, and a
 `try`/`catch` around an un-awaited `peer.notify(x)` does not.
 
 ### Example

@@ -352,13 +352,18 @@ class Peer:
                 f"stream ids are exhausted at {MAX_STREAM_ID}; this connection can open no more (WSM-SID-007)"
             )
         stream_id = self._next_id
+        end = end or oneway
+        frame = Frame("open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway)
+        if oneway:
+            # Nothing on a oneway stream reports a failure back, so the codec's error is raised here,
+            # before the id is allocated (WSM-ERR-017).
+            self._codec.encode(frame)
         self._next_id += 2
         self._highest_local_open = stream_id
         if self._exhausted():
             self._begin_exhaustion_shutdown()
         stream = Stream(self, stream_id, headers=headers, payload=payload, local=True)
         stream.oneway = oneway
-        end = end or oneway
         if self._exchange_handlers:
             record = stream._exchange = ExchangeRecorder(self.id, self._exchange_limit)
             record.request.headers = headers
@@ -368,7 +373,7 @@ class Peer:
         stream.state = StreamState.HALF_CLOSED_LOCAL if end else StreamState.OPEN
         if not oneway:
             self._streams[stream_id] = stream
-        self._enqueue(Frame("open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway))
+        self._enqueue(frame)
         if oneway:
             stream._close_normally()
         return stream
@@ -964,6 +969,13 @@ class Peer:
             logger.exception("muxws conn=%s error_serializer raised; sending the reset without a payload", self.id)
             payload = None
         if stream.state is not StreamState.CLOSED:
+            if payload is not None:
+                try:
+                    self._codec.encode_payload(payload)
+                except Exception:  # noqa: BLE001
+                    # The reset is sent without the payload the codec refuses (WSM-ERR-017).
+                    logger.exception("muxws conn=%s cannot encode the error payload; resetting without it", self.id)
+                    payload = None
             self._enqueue(
                 Frame(
                     "reset",

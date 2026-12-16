@@ -97,6 +97,11 @@ export interface StreamPeer {
    * (WSM-API-028). Optional; without it the headers are sent unchanged.
    */
   replyHeadersFor?(headers: Record<string, unknown> | null, stream: Stream<any>): Record<string, unknown> | null;
+  /**
+   * @internal Throw the codec's error for a frame it cannot encode (WSM-ERR-017). Optional; without it a
+   * frame is checked only by the writer.
+   */
+  checkEncodable?(frame: Frame): void;
 }
 
 /** Sentinel pushed into the iteration queue to end a `for await` cleanly. */
@@ -340,8 +345,11 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
     if (this.state === StreamState.HALF_CLOSED_LOCAL) {
       throw new StreamClosed(`stream ${this.id} already sent end; it cannot send again`);
     }
+    const sentAFrame = this.sentAFrame;
     const headers = this.leadingHeaders(options.headers);
-    this.peer.enqueue({ type: 'data', stream: this.id, payload, headers, end });
+    const frame: Frame = { type: 'data', stream: this.id, payload, headers, end };
+    if (end) this.throwIfUnencodable(frame, sentAFrame);
+    this.peer.enqueue(frame);
     if (this.recorder !== null) {
       if (payload !== ABSENT && payload !== undefined) this.recorder.local.payload(payload);
       if (end) this.recorder.local.end(null);
@@ -371,15 +379,18 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
       throw new StreamClosed(`stream ${this.id} already sent end; it cannot end twice`);
     }
     const payload = options.payload === undefined ? ABSENT : options.payload;
+    const sentAFrame = this.sentAFrame;
     const headers = this.leadingHeaders(options.headers);
-    this.peer.enqueue({
+    const frame: Frame = {
       type: 'data',
       stream: this.id,
       payload,
       headers,
       end: true,
       trailers: options.trailers ?? null,
-    });
+    };
+    this.throwIfUnencodable(frame, sentAFrame);
+    this.peer.enqueue(frame);
     if (this.recorder !== null) {
       if (payload !== ABSENT) this.recorder.local.payload(payload);
       this.recorder.local.end(options.trailers);
@@ -390,6 +401,20 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
   /** Send `payload` with `end`; for unary handlers. */
   async reply(payload: unknown, options: ReplyOptions = {}): Promise<void> {
     await this.end({ payload, trailers: options.trailers, headers: options.headers });
+  }
+
+  /**
+   * Throw the codec's error for a frame that ends this side, before it is enqueued (WSM-ERR-017).
+   *
+   * The stream stays open and its first frame stays unsent, so the caller can still send.
+   */
+  private throwIfUnencodable(frame: Frame, sentAFrame: boolean): void {
+    try {
+      this.peer.checkEncodable?.(frame);
+    } catch (error) {
+      this.sentAFrame = sentAFrame;
+      throw error;
+    }
   }
 
   /**

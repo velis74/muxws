@@ -778,6 +778,10 @@ export class Peer {
     const end = resolved.end === true || oneway;
 
     const streamId = this.nextId;
+    const frame: Frame = { type: 'open', stream: streamId, payload, headers, end, oneway };
+    // Nothing on a oneway stream reports a failure back, so the codec's error is thrown here, before the
+    // id is allocated (WSM-ERR-017).
+    if (oneway) this.checkEncodable(frame);
     this.nextId += 2;
     this.highestLocalOpen = streamId;
     const stream = new Stream<T>(this, streamId, { headers, payload, local: true });
@@ -790,7 +794,7 @@ export class Peer {
     }
     stream.state = end ? StreamState.HALF_CLOSED_LOCAL : StreamState.OPEN;
     if (!oneway) this.liveStreams.set(streamId, stream);
-    this.enqueue({ type: 'open', stream: streamId, payload, headers, end, oneway });
+    this.enqueue(frame);
     if (oneway) stream.closeSilently();
     if (this.exhausted()) this.beginExhaustionShutdown();
     return stream;
@@ -904,6 +908,11 @@ export class Peer {
   /** @internal Queue `frame` for the writer. Synchronous, so `open()` does not suspend mid-allocation. */
   enqueue(frame: Frame): void {
     this.writer.enqueue(frame);
+  }
+
+  /** @internal Throw the codec's error for a frame it cannot encode (WSM-ERR-017). */
+  checkEncodable(frame: Frame): void {
+    this.codec.encode(frame);
   }
 
   /** @internal Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`). */
@@ -1509,6 +1518,15 @@ export class Peer {
     }
     const reason = errorMessage(error);
     if (stream.state !== StreamState.CLOSED) {
+      if (payload !== null) {
+        try {
+          this.codec.encodePayload(payload);
+        } catch (encodeError) {
+          // The reset is sent without the payload the codec refuses (WSM-ERR-017).
+          logger.error(`muxws conn=${this.id} cannot encode the error payload; resetting without it`, encodeError);
+          payload = null;
+        }
+      }
       this.enqueue({
         type: 'reset',
         stream: stream.id,

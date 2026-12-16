@@ -45,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and number keys keeping their type (a Python peer decodes `new Map([[1, "a"]])` as `{1: "a"}`); it was encoded as
   an empty map. A `Set`, and a `Map` key that is not a string or a number, throw `TypeError` instead of encoding as
   an empty map. Nesting through a `Map` counts towards the encoder's limit of 100 levels (WSM-CDC-030).
+- `end()`, `reply()`, `send()` with `end`, and `notify()` raise the codec's error for a payload, headers or trailers
+  the codec cannot encode, and nothing is sent; the stream can still send. The writer closed the connection with
+  1011 for such a frame and the caller got no error. The reset of a raising handler is sent without an error payload
+  the codec cannot encode, instead of closing the connection (WSM-ERR-017).
 
 ## [0.4.9] - 2026-12-02
 

@@ -1688,12 +1688,62 @@ async def test_mixed_text_and_binary_fragments_reset_only_that_stream():
 async def test_an_unencodable_frame_for_a_removed_stream_closes_the_socket(make_pair):
     """A frame that cannot be encoded and has no live stream closes the socket and reports code 1011.
 
-    The error serialiser returns a payload the codec cannot encode; the stream is already removed when
-    the writer encodes its reset.
+    The handler changes its reply payload after `reply()` checked it; the stream is already removed
+    when the writer encodes the reply.
     """
-    pair = make_pair(error_serializer=lambda _exc: {"blob": object()})
+    pair = make_pair()
     closes: list[Any] = []
     pair.acceptor.on_close(closes.append)
+
+    async def handler(payload: Any, stream: Stream) -> None:
+        _ = payload
+        answer: dict[str, Any] = {"ok": True}
+        await stream.reply(answer)
+        answer["blob"] = object()
+
+    pair.acceptor.on_stream(handler)
+    pair.start()
+    try:
+        pair.dialer.open({"q": 1}, end=True)
+        await pair.settle()
+
+        assert pair.acceptor.is_open is False
+        assert [reason.code for reason in closes] == [1011]
+        assert pair.acceptor_socket.is_closed
+    finally:
+        await pair.stop()
+
+
+async def test_a_reply_the_codec_cannot_encode_raises_to_the_caller_and_keeps_the_stream(make_pair):
+    """WSM-ERR-017: `reply()` raises the codec's error, sends nothing, and the stream can still answer."""
+    pair = make_pair()
+    refused: list[BaseException] = []
+
+    async def handler(payload: Any, stream: Stream) -> None:
+        _ = payload
+        try:
+            await stream.reply({"blob": b"\x00"}, headers={"h": 1})
+        except TypeError as exc:
+            refused.append(exc)
+        await stream.reply({"ok": True}, headers={"h": 2})
+
+    pair.acceptor.on_stream(handler)
+    pair.start()
+    try:
+        stream = pair.dialer.open({"q": 1}, end=True)
+        assert await stream == {"ok": True}
+        assert stream.reply_headers == {"h": 2}
+        assert len(refused) == 1
+        assert [frame.type for frame in pair.sent_by("acceptor") if frame.stream == stream.id] == ["data"]
+        assert pair.acceptor.is_open
+        assert pair.dialer.is_open
+    finally:
+        await pair.stop()
+
+
+async def test_a_handler_error_payload_the_codec_cannot_encode_is_left_out_of_the_reset(make_pair):
+    """WSM-ERR-017: the reset of a raising handler goes out without a payload the codec refuses."""
+    pair = make_pair(error_serializer=lambda _exc: {"blob": object()})
 
     async def handler(payload: Any, stream: Stream) -> None:
         _ = (payload, stream)
@@ -1702,12 +1752,38 @@ async def test_an_unencodable_frame_for_a_removed_stream_closes_the_socket(make_
     pair.acceptor.on_stream(handler)
     pair.start()
     try:
-        pair.dialer.open({"q": 1})
+        with pytest.raises(RemoteError) as info:
+            await pair.dialer.request({"q": 1})
+        assert info.value.code is ResetCode.APPLICATION_ERROR
+        assert info.value.payload is None
+        assert str(info.value) == "handler said no"
+        assert pair.acceptor.is_open
+        assert pair.dialer.is_open
+    finally:
+        await pair.stop()
+
+
+async def test_a_notify_the_codec_cannot_encode_raises_and_allocates_no_id(make_pair):
+    """WSM-ERR-017: `notify()` raises the codec's error, sends nothing, and the connection stays open."""
+    pair = make_pair()
+    received: list[Any] = []
+
+    async def handler(payload: Any, stream: Stream) -> None:
+        _ = stream
+        received.append(payload)
+
+    pair.acceptor.on_stream(handler)
+    pair.start()
+    try:
+        with pytest.raises(TypeError):
+            await pair.dialer.notify({"blob": b"\x00"})
+        await pair.dialer.notify({"n": 2})
         await pair.settle()
 
-        assert pair.acceptor.is_open is False
-        assert [reason.code for reason in closes] == [1011]
-        assert pair.acceptor_socket.is_closed
+        assert received == [{"n": 2}]
+        assert [frame.stream for frame in pair.frames_of_type("dialer", "open")] == [1]
+        assert pair.dialer.is_open
+        assert pair.acceptor.is_open
     finally:
         await pair.stop()
 
