@@ -301,6 +301,14 @@ describe('Date under the codecs', () => {
     const json = new JsonCodec();
     expect(json.decodePayload(json.encodePayload({ at }))).toEqual({ at: '2026-12-16T12:00:00.123Z' });
   });
+
+  it('throws TypeError for an invalid Date, in a payload and in headers; json sends null - WSM-CDC-031', () => {
+    const invalid = new Date(Number.NaN);
+    expect(() => codec.encodePayload({ list: [invalid] })).toThrow(TypeError);
+    expect(() => codec.encode({ type: 'data', stream: 1, payload: 1, headers: { at: invalid } })).toThrow(TypeError);
+    const json = new JsonCodec();
+    expect(json.decodePayload(json.encodePayload({ at: invalid }))).toEqual({ at: null });
+  });
 });
 
 // --------------------------------------------------------------------------- decode failures

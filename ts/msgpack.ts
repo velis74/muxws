@@ -67,14 +67,20 @@ function holdsMap(value: unknown, holders: MapHolders): boolean {
  * empty map.
  *
  * Every `ArrayBuffer` becomes a `Uint8Array` (WSM-CDC-008) and every `Map` a `MapEntries`, added to
- * `holders` with every container above it (WSM-CDC-030). A `Set` or a map key that is not a string or
- * a number throws `TypeError`; a value deeper than `MAX_DEPTH` throws the encoder's `Error`. Subtrees
- * without any of these are returned as they are, not copied.
+ * `holders` with every container above it (WSM-CDC-030). A `Set`, a map key that is not a string or a
+ * number, and an invalid `Date` (WSM-CDC-031) throw `TypeError`; a value deeper than `MAX_DEPTH` throws
+ * the encoder's `Error`. Subtrees without any of these are returned as they are, not copied.
  */
 function prepare(value: unknown, holders: MapHolders, depth: number): unknown {
   if (depth > MAX_DEPTH) throw new Error(`Too deep objects in depth ${depth}`);
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) return value;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new TypeError('the msgpack codec cannot encode an invalid Date: it names no instant (WSM-CDC-031)');
+    }
+    return value;
+  }
 
   if (value instanceof Set) {
     throw new TypeError('the msgpack codec cannot encode a Set: msgpack has no set type (WSM-CDC-030)');

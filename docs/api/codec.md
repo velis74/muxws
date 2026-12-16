@@ -303,7 +303,11 @@ timezone-aware Python `datetime` encode as it; it decodes as a `Date` in TypeScr
 reaches TypeScript as `new Date('2026-12-16T12:00:00Z')` and comes back as
 `datetime(2026, 12, 16, 12, tzinfo=timezone.utc)`. A `Date` holds milliseconds, so the microseconds
 of a `datetime` below one millisecond are lost in TypeScript; between two Python peers they are kept.
-A naive `datetime` raises `ValueError`.
+A naive `datetime` raises `ValueError`, and an invalid `Date` (`new Date(NaN)`) `TypeError`; under
+JSON an invalid `Date` is sent as `null`. A `Date` can hold instants after the year 9999 and before
+the year 1, which a `datetime` cannot: Python resets the stream of a frame carrying one with
+`PROTOCOL_ERROR` and keeps the connection. A timestamp outside a `Date`'s range decodes in TypeScript
+as an invalid `Date`.
 
 ::: warning Map keys between Python and TypeScript
 The TypeScript decoder accepts only string and number map keys, and refuses the key `"__proto__"`.
@@ -359,15 +363,18 @@ The constructor raises nothing. `decode` and `decode_payload` / `decodePayload` 
 for input msgpack cannot parse, **and** for a `str` / `string`: a text WebSocket message cannot carry
 msgpack, and a text message on a binary connection is a protocol violation by the remote. `decode`
 also raises `ProtocolError` when the message decodes to something that is not a map, and in TypeScript
-for a map key that is not a string or a number, or the key `"__proto__"`.
+for a map key that is not a string or a number, or the key `"__proto__"`. In Python a timestamp outside
+the years 1 to 9999 raises `ProtocolError`; from `decode`, when the rest of the message decodes, it is
+the subclass `UndecodableValue`, whose `frame` is the envelope without payload, headers and trailers,
+and the peer resets that frame's stream (WSM-CDC-031).
 
 `encode` and `encode_payload` / `encodePayload` raise:
 
 - Python: `msgpack`'s own errors: `TypeError` for a type it cannot pack (`set`, any other object),
   `ValueError` for a `datetime` without a timezone and for a circular structure, `OverflowError` for an
   integer outside the 64-bit range.
-- TypeScript: `TypeError` for a `Set` and for a `Map` key that is not a string or a number
-  (WSM-CDC-030); `@msgpack/msgpack`'s `Error` for a function, a symbol or a `bigint`
+- TypeScript: `TypeError` for a `Set`, for a `Map` key that is not a string or a number
+  (WSM-CDC-030) and for an invalid `Date` (WSM-CDC-031); `@msgpack/msgpack`'s `Error` for a function, a symbol or a `bigint`
   (`Unrecognized object`) and for nesting deeper than 100 levels, `Map` levels included, or a circular
   structure (`Too deep objects in depth 101`).
 

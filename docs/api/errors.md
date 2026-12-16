@@ -16,6 +16,7 @@ is never re-exported from the root. The right-hand column says where each of tho
 ```text
 MuxwsError                          from muxws / 'muxws' — the whole tree is catchable as this
 ├── ProtocolError
+│   └── UndecodableValue            py: muxws.errors
 ├── ConnectionClosed
 ├── ConnectionGoingAway
 ├── StreamAlreadyConsumed
@@ -131,6 +132,12 @@ try {
 This peer or the remote broke the protocol: a frame with no `type`, a frame carrying both `payload`
 and `fragment`, a codec handed a message it cannot represent, or a local call that would put an
 illegal value on the wire. It indicates a bug and is not retryable.
+
+Python's subclass `UndecodableValue(message, frame)` (in `muxws.errors`) is raised by a codec's
+`decode` for a message whose envelope decodes and whose payload, headers or trailers hold a value that
+does not, such as a msgpack timestamp outside the years 1 to 9999. `frame` is the envelope without
+payload, headers and trailers; the peer resets that frame's stream with `PROTOCOL_ERROR` and keeps the
+connection (WSM-CDC-031).
 
 ### Signature
 

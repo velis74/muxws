@@ -25,6 +25,7 @@ from muxws.errors import (
     ResetCode,
     StreamReset,
     StreamTimeout,
+    UndecodableValue,
 )
 from muxws.exchange import checked_max_payloads, Exchange, ExchangeHandler, ExchangeRecorder, SideRecord
 from muxws.fragment import encoded_length, EncodedFrame, MAX_FRAME_BYTES, prepare_frame
@@ -579,6 +580,13 @@ class Peer:
                     return
                 try:
                     frame = self._codec.decode(message)
+                except UndecodableValue as exc:
+                    # The envelope names the stream; only that stream is reset (WSM-CDC-031, WSM-STM-024).
+                    self._report_frame("rx", exc.frame, message)
+                    await self._refuse_frame(
+                        exc.frame, ResetCode.PROTOCOL_ERROR, f"undecodable message: {exc}", f"undecodable value: {exc}"
+                    )
+                    continue
                 except ProtocolError as exc:
                     await self._fail_connection(f"undecodable message: {exc}")
                     return
@@ -616,9 +624,23 @@ class Peer:
         size = encoded_length(message)
         if size <= self._max_frame_bytes:
             return True
+        await self._refuse_frame(
+            frame,
+            ResetCode.PAYLOAD_TOO_LARGE,
+            f"a connection-level frame of {size} bytes exceeds the cap",
+            f"an encoded message of {size} bytes exceeds this receiver's cap (WSM-FRG-031)",
+        )
+        return False
+
+    async def _refuse_frame(self, frame: Frame, code: ResetCode, connection_reason: str, reason: str) -> None:
+        """Answer a frame this peer does not process: reset its stream, or end a connection-level one.
+
+        An `open` is admitted first, so its id counts toward the high-water mark; a `data` or `reset`
+        without a live stream is classified by that mark (WSM-STM-002/003).
+        """
         if frame.stream is None:
-            await self._fail_connection(f"a connection-level frame of {size} bytes exceeds the cap")
-            return False
+            await self._fail_connection(connection_reason)
+            return
 
         stream = self._streams.get(frame.stream)
         continues_open = stream is not None and stream._opening and frame.fragment is not None
@@ -626,27 +648,15 @@ class Peer:
             # The id of an over-cap `open` is validated and counts toward the high-water mark, so a later
             # `data` or `reset` on it is ignored (WSM-STM-002) and is not above the mark (WSM-STM-003).
             if not await self._admit_remote_open(frame.stream):
-                return False
+                return
         elif stream is None and frame.type in ("data", "reset"):
             # No live stream to reset: the id is classified by the high-water mark (WSM-STM-002/003).
             await self._on_stream_frame(frame)
-            return False
+            return
         if stream is not None:
-            await self._reset_stream(
-                stream,
-                ResetCode.PAYLOAD_TOO_LARGE,
-                f"an encoded message of {size} bytes exceeds this receiver's cap (WSM-FRG-031)",
-            )
+            await self._reset_stream(stream, code, reason)
         else:
-            self._enqueue(
-                Frame(
-                    "reset",
-                    stream=frame.stream,
-                    code=int(ResetCode.PAYLOAD_TOO_LARGE),
-                    reason=f"an encoded message of {size} bytes exceeds this receiver's cap",
-                )
-            )
-        return False
+            self._enqueue(Frame("reset", stream=frame.stream, code=int(code), reason=reason))
 
     async def _dispatch(self, frame: Frame) -> bool:
         """Route one decoded frame. Returns False when the connection must end."""

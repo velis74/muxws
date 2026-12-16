@@ -11,12 +11,13 @@ is imported only by an application that imports this module. The module does not
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Final
 
 import msgpack
 
-from muxws.errors import ProtocolError
-from muxws.frames import Frame, from_mapping, to_mapping
+from muxws.errors import ProtocolError, UndecodableValue
+from muxws.frames import ABSENT, Frame, from_mapping, to_mapping
 
 #: `use_bin_type=True` keeps `bytes` and `str` distinct on the wire; bytes are a payload type under
 #: a binary codec (WSM-CDC-008). It is the msgpack 1.x default and is stated explicitly: with the
@@ -46,6 +47,9 @@ def _unpack(data: str | bytes, what: str) -> Any:
         )
     try:
         return msgpack.unpackb(data, **_UNPACK_KWARGS)
+    except OverflowError as exc:
+        # A timestamp outside the years 1 to 9999 has no `datetime` (WSM-CDC-031).
+        raise ProtocolError(f"the msgpack codec could not decode the {what}: {exc} (WSM-CDC-031)") from exc
     except (msgpack.UnpackException, ValueError, TypeError) as exc:
         raise ProtocolError(f"the msgpack codec could not decode the {what}: {exc} (WSM-FRM-005)") from exc
 
@@ -62,7 +66,12 @@ class MsgpackCodec:
         return msgpack.packb(to_mapping(frame), **_PACK_KWARGS)
 
     def decode(self, message: str | bytes) -> Frame:
-        mapping = _unpack(message, "message")
+        try:
+            mapping = _unpack(message, "message")
+        except ProtocolError as exc:
+            if not isinstance(exc.__cause__, OverflowError):
+                raise
+            raise _undecodable_timestamp(message, exc) from exc.__cause__
         if not isinstance(mapping, dict):
             raise ProtocolError(f"a frame must decode to a map, got {type(mapping).__name__} (WSM-FRM-005)")
         return from_mapping(mapping)
@@ -72,3 +81,21 @@ class MsgpackCodec:
 
     def decode_payload(self, data: str | bytes) -> Any:
         return _unpack(data, "reassembled payload")
+
+
+def _undecodable_timestamp(message: str | bytes, error: ProtocolError) -> ProtocolError:
+    """`UndecodableValue` with the envelope of a message holding a timestamp without a `datetime`.
+
+    The message is decoded again with the extension as `msgpack.Timestamp`, which has no range limit,
+    so the peer can reset the stream it names (WSM-CDC-031). A message that does not decode to a frame
+    that way raises `error`.
+    """
+    try:
+        mapping = msgpack.unpackb(message, **{**_UNPACK_KWARGS, "timestamp": 0})
+        if not isinstance(mapping, dict):
+            return error
+        frame = from_mapping(mapping)
+    except (msgpack.UnpackException, ValueError, TypeError, ProtocolError):
+        return error
+    envelope = replace(frame, payload=ABSENT, headers=None, trailers=None)
+    return UndecodableValue(str(error), envelope)

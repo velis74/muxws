@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from muxws.frames import Frame
 
 
 class ResetCode(IntEnum):
@@ -30,6 +33,18 @@ class MuxwsError(Exception):
 
 class ProtocolError(MuxwsError):
     """This peer or the remote violated the specification."""
+
+
+class UndecodableValue(ProtocolError):
+    """A message whose envelope decodes, holding a payload, headers or trailers value that does not.
+
+    Raised by a codec's `decode`. `frame` is the decoded envelope without its payload, headers and
+    trailers; the peer resets that frame's stream and keeps the connection (WSM-CDC-031, WSM-STM-024).
+    """
+
+    def __init__(self, message: str, frame: Frame) -> None:
+        super().__init__(message)
+        self.frame = frame
 
 
 class ConnectionClosed(MuxwsError):

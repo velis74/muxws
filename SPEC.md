@@ -256,7 +256,7 @@ every *other* stream, the connection is kept** (WSM-STM-024).
 
 | Level | Cases | Answer |
 |---|---|---|
-| stream | `data` after receiving `end`; a non-fragment frame mid-reassembly (WSM-FRG-033); an over-size frame the receiver declines (WSM-FRG-031); a payload over `max_payload_bytes` (WSM-FRG-032); an `open` beyond the receiver's concurrency limit (WSM-STM-036) | `reset` that stream: `PROTOCOL_ERROR`, except `PAYLOAD_TOO_LARGE` for the size cases and `REFUSED` for the concurrency case |
+| stream | `data` after receiving `end`; a payload, headers or trailers value the codec cannot decode in a message whose envelope it decodes (WSM-CDC-031); a non-fragment frame mid-reassembly (WSM-FRG-033); an over-size frame the receiver declines (WSM-FRG-031); a payload over `max_payload_bytes` (WSM-FRG-032); an `open` beyond the receiver's concurrency limit (WSM-STM-036) | `reset` that stream: `PROTOCOL_ERROR`, except `PAYLOAD_TOO_LARGE` for the size cases and `REFUSED` for the concurrency case |
 | connection | a message the codec cannot decode; a missing `type`; a wrong-parity stream id; an `open` whose id is not greater than that peer's highest previous open; a `data` or `reset` naming an id **above** the high-water mark | `goaway(PROTOCOL_ERROR)`, then close the socket |
 | neither | a `data` or `reset` for an id that is not live (closed, or never opened) but is **at or below** the high-water mark | ignore silently — no reset, no connection error, at most a counter |
 
@@ -617,8 +617,15 @@ in every language.
   `Date` carries milliseconds and a `datetime` microseconds, so a `datetime` reaching TypeScript loses
   its sub-millisecond part. A naive `datetime` names no instant and MUST raise `ValueError`. Under
   JSON, which has no time type, a TypeScript `Date` encodes as its ISO 8601 string (`toJSON()`) and
-  decodes as that string; a Python `datetime` raises `TypeError`.
+  decodes as that string; a Python `datetime` raises `TypeError`. An invalid `Date` (`getTime()` is
+  `NaN`) names no instant and MUST raise `TypeError` under msgpack; under JSON it encodes as `null`. A
+  timestamp the receiving port's time type cannot hold is a value the codec cannot decode: Python
+  (years 1 to 9999) MUST reset the stream of the frame carrying it with `PROTOCOL_ERROR` and keep the
+  connection, whether the frame is whole or fragmented (WSM-STM-024); TypeScript decodes a timestamp
+  outside a `Date`'s range (±8.64e15 ms) as an invalid `Date`.
   Test: `msgpack__test.py::test_an_aware_datetime_round_trips_as_a_utc_datetime`,
+  `msgpack__test.py::test_a_timestamp_without_a_datetime_resets_its_stream_only`, `ts/msgpack.spec.ts`
+  *"throws TypeError for an invalid Date, in a payload and in headers; json sends null"*,
   `msgpack__test.py::test_a_typescript_date_decodes_as_a_datetime`, `ts/msgpack.spec.ts`
   *"decodes a Python datetime as a Date"*, and `interop/drive.sh` under msgpack (both directions).
 
@@ -926,7 +933,8 @@ not part of this tree.
   `::test_each_unknown_frame_type_is_logged_once`.
 - **WSM-FRM-004** `payload` and `fragment` MUST NOT both appear on one frame.
 - **WSM-FRM-005** A frame missing `type`, or a message the configured codec refuses to decode, is a
-  **connection-level** protocol error (§4.3).
+  **connection-level** protocol error (§4.3), except a message whose envelope decodes and whose
+  payload, headers or trailers hold a value that does not (WSM-CDC-031), which resets its stream.
 - **WSM-FRM-006** muxws MUST NOT define any message vocabulary inside `payload`: no `kind` field, no
   reserved key, no discriminator of any sort.
 - **WSM-FRM-010** `open` opens a stream. Sender: either peer, using its own parity. Fields: `stream`
