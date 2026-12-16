@@ -15,12 +15,16 @@ from decimal import Decimal
 from typing import Any, Literal, TYPE_CHECKING
 
 from muxws.errors import StreamReset
+from muxws.fragment import encoded_length
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle only matters to a type checker
+    from muxws.codecs import Codec
     from muxws.stream import Stream
 
 #: Called once per finished stream with its `Exchange`. The return value is ignored; a coroutine is not awaited.
 ExchangeHandler = Callable[["Exchange"], Any]
+
+_PayloadHook = Callable[[Any, Literal["request", "response"]], Any]
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -39,15 +43,22 @@ class ExchangeSide:
     trailers: dict[str, Any] | None
     #: Whether the side sent `end`.
     ended: bool
+    #: Encoded size of all `payload_count` payloads under the connection's codec, in bytes.
+    bytes: int = 0
 
-    def _as_dict(self, trim_payload_size: int | None) -> dict[str, Any]:
+    def _as_dict(
+        self, name: Literal["request", "response"], trim_payload_size: int | None, hook: _PayloadHook | None
+    ) -> dict[str, Any]:
         payloads = [_plain(payload) for payload in self.payloads]
+        if hook is not None:
+            payloads = [hook(payload, name) for payload in payloads]
         if trim_payload_size is not None:
             payloads = [_trimmed(payload, trim_payload_size) for payload in payloads]
         return {
             "headers": _plain(self.headers),
             "payloads": payloads,
             "payload_count": self.payload_count,
+            "bytes": self.bytes,
             "trailers": _plain(self.trailers),
             "ended": self.ended,
         }
@@ -82,13 +93,19 @@ class Exchange:
     #: Seconds from creation to the end of the stream.
     duration: float
 
-    def as_dict(self, trim_payload_size: int | None = None) -> dict[str, Any]:
+    def as_dict(
+        self,
+        trim_payload_size: int | None = None,
+        *,
+        payload: Callable[[Any, Literal["request", "response"]], Any] | None = None,
+    ) -> dict[str, Any]:
         """A new JSON-ready dict of the exchange; binary values become base64 strings.
 
-        With `trim_payload_size`, a payload whose compact JSON exceeds that many UTF-8 bytes is
-        replaced by a string of its first `trim_payload_size` bytes, cut back to a character boundary,
-        followed by `…(trimmed N bytes)…`. Headers and trailers are never trimmed. Raises `ValueError`
-        for a negative or non-integer limit.
+        `payload(value, side)` is called with a JSON-ready copy of each payload, which it may change in
+        place, and returns the value the record holds; it runs before trimming. With `trim_payload_size`,
+        a payload whose compact JSON exceeds that many UTF-8 bytes is replaced by a string of its first
+        `trim_payload_size` bytes, cut back to a character boundary, followed by `…(trimmed N bytes)…`.
+        Headers and trailers are never trimmed. Raises `ValueError` for a negative or non-integer limit.
         """
         if trim_payload_size is not None and (not _is_int(trim_payload_size) or trim_payload_size < 0):
             raise ValueError(f"trim_payload_size must be an integer >= 0 or None, not {trim_payload_size!r}")
@@ -99,8 +116,8 @@ class Exchange:
             "stream": self.stream,
             "opened_by": self.opened_by,
             "oneway": self.oneway,
-            "request": self.request._as_dict(trim_payload_size),
-            "response": self.response._as_dict(trim_payload_size),
+            "request": self.request._as_dict("request", trim_payload_size, payload),
+            "response": self.response._as_dict("response", trim_payload_size, payload),
             "outcome": self.outcome,
             "reset_by": self.reset_by,
             "code": self.code,
@@ -120,24 +137,27 @@ def checked_max_payloads(max_payloads: int | None) -> int | None:
 class SideRecord:
     """The live record of one side of a stream. Payloads are kept by reference, up to `limit`."""
 
-    __slots__ = ("count", "ended", "headers", "limit", "payloads", "trailers")
+    __slots__ = ("codec", "count", "ended", "headers", "limit", "payloads", "size", "trailers")
 
-    def __init__(self, limit: int | None) -> None:
+    def __init__(self, codec: Codec, limit: int | None) -> None:
+        self.codec = codec
         self.limit = limit
         self.headers: dict[str, Any] | None = None
         self.payloads: list[Any] = []
         self.count = 0
+        self.size = 0
         self.trailers: dict[str, Any] | None = None
         self.ended = False
 
     def add(self, payload: Any) -> None:
         self.count += 1
+        self.size += _payload_size(self.codec, payload)
         if self.limit is None or len(self.payloads) < self.limit:
             self.payloads.append(payload)
 
     def frozen(self, limit: int | None) -> ExchangeSide:
         payloads = self.payloads if limit is None else self.payloads[:limit]
-        return ExchangeSide(self.headers, tuple(payloads), self.count, self.trailers, self.ended)
+        return ExchangeSide(self.headers, tuple(payloads), self.count, self.trailers, self.ended, self.size)
 
 
 class ExchangeRecorder:
@@ -145,12 +165,12 @@ class ExchangeRecorder:
 
     __slots__ = ("conn", "first_response", "request", "reset_by", "response", "started", "started_at")
 
-    def __init__(self, conn: str, limit: int | None) -> None:
+    def __init__(self, conn: str, codec: Codec, limit: int | None) -> None:
         self.conn = conn
         self.started_at = datetime.now(timezone.utc)
         self.started = time.monotonic()
-        self.request = SideRecord(limit)
-        self.response = SideRecord(limit)
+        self.request = SideRecord(codec, limit)
+        self.response = SideRecord(codec, limit)
         self.first_response: float | None = None
         #: "local" or "remote" for a reset, None for a socket loss; read only when the stream was reset.
         self.reset_by: str | None = "local"
@@ -192,6 +212,14 @@ class ExchangeRecorder:
             first_response=self.first_response,
             duration=ended_at - self.started,
         )
+
+
+def _payload_size(codec: Codec, payload: Any) -> int:
+    """Byte length of `payload` encoded by `codec`; 0 for a payload the codec cannot encode."""
+    try:
+        return encoded_length(codec.encode_payload(payload))
+    except Exception:  # noqa: BLE001 - such a payload is never sent: its frame fails the stream
+        return 0
 
 
 def _is_int(value: Any) -> bool:

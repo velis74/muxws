@@ -1159,7 +1159,7 @@ def on_exchange(
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `handler` | `Callable[[Exchange], Any]` | required | Called `(exchange)`, synchronously on the event loop, once per finished stream, in registration order. Its return value is ignored; a coroutine it returns (an `async def` handler) is closed without running and logged as an error under `muxws.frames`. Isolated: an exception from it is logged under `muxws.frames` like an `on_frame` handler error, the remaining handlers run, and the stream and the connection are not affected. |
-| `max_payloads` | `int \| None` | `100` | Payloads per side this handler receives: the first `max_payloads`. `None` is unlimited, `0` timing and outcome only. The peer records per side up to the largest limit among the handlers registered when a stream is created, so a handler registered later with a larger limit receives what was recorded. `payload_count` counts every payload regardless. |
+| `max_payloads` | `int \| None` | `100` | Payloads per side this handler receives: the first `max_payloads`. `None` is unlimited, `0` timing and outcome only. The peer records per side up to the largest limit among the handlers registered when a stream is created, so a handler registered later with a larger limit receives what was recorded. `payload_count` and `bytes` count every payload regardless. |
 
 ### Return
 

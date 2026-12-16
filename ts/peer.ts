@@ -667,7 +667,7 @@ export class Peer {
       }
       limit = Math.max(limit, maxPayloads);
     }
-    return new ExchangeRecorder(this.id, limit);
+    return new ExchangeRecorder(this.id, this.codec, limit);
   }
 
   /**

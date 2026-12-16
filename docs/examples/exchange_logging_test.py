@@ -100,8 +100,12 @@ async def test_a_long_payload_is_trimmed_and_still_redacted(log_dir: Path, peers
     await dialer.request({"password": "hunter2", "blob": "z" * 10_000}, timeout=5.0)
 
     [record] = written_records(log_dir)
-    assert record["request"]["payloads"] == ["***"]
+    [request] = record["request"]["payloads"]
+    assert request.startswith('{"password":"***","blob":"zzz')
+    # 10 028 bytes of JSON after redaction, of which 4096 stay.
+    assert request.endswith("…(trimmed 5932 bytes)…")
     assert record["response"]["payloads"] == [{"size": 10_000}]
+    assert "hunter2" not in (log_dir / "exchanges.jsonl").read_text(encoding="utf-8")
 
 
 async def test_a_reset_stream_is_written_with_its_code(log_dir: Path, peers: tuple[Peer, Peer]) -> None:
@@ -111,7 +115,7 @@ async def test_a_reset_stream_is_written_with_its_code(log_dir: Path, peers: tup
         raise ValueError("no")
 
     acceptor.on_stream(handler)
-    log_exchanges(acceptor, redact=None)
+    log_exchanges(acceptor, redact_payload=None, redact=None)
 
     with pytest.raises(RemoteError):
         await dialer.request("hi", timeout=5.0)

@@ -7,6 +7,24 @@ below.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.10] - 2026-12-16
+
+### Added
+
+- `Exchange.as_dict(trim_payload_size=None, *, payload=None)` (TypeScript `asDict({ trimPayloadSize, payload })`):
+  `payload(value, side)` is called with a JSON-ready copy of each payload and its side (`"request"` or
+  `"response"`) before trimming, and its return value takes the payload's place in the record. A redaction hook
+  receives the whole value of a payload the record holds trimmed (WSM-OBS-010). TypeScript exports
+  `ExchangeSideName`.
+- `ExchangeSide.bytes` (TypeScript `bytes`), also `bytes` in each side of the `as_dict` record: the encoded size
+  of all the side's payloads under the connection's codec, frame envelopes, headers and trailers not counted
+  (WSM-OBS-012).
+
+### Changed
+
+- The exchange log recipe (`docs/examples/exchange_logging.py`, `exchange-logging.ts`) redacts payloads through
+  the `payload` hook.
+
 ## [0.4.9] - 2026-12-02
 
 ### Fixed

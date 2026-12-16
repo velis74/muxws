@@ -1028,17 +1028,25 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
 - **WSM-OBS-009** A handler MUST be called synchronously. An exception from it MUST be logged as an
   `on_frame` handler error is (WSM-OBS-003), the remaining handlers MUST run, and the stream and the
   connection MUST be unaffected. A returned value, a coroutine or promise included, is ignored.
-- **WSM-OBS-010** `Exchange.as_dict(trim_payload_size=None)` (TypeScript `asDict({ trimPayloadSize })`) MUST
-  return a new JSON-ready structure with the keys, in order, `ts`, `conn`, `stream`, `opened_by`, `oneway`,
-  `request`, `response`, `outcome`, `reset_by`, `code`, `reason`, `first_response_ms`, `duration_ms`, and per
-  side `headers`, `payloads`, `payload_count`, `trailers`, `ended`. `ts` is `started_at` in ISO 8601 UTC with
-  milliseconds and `Z`; the two durations are milliseconds rounded to three decimals. Binary values in
-  headers, payloads and trailers become base64 strings. With a `trim_payload_size`, a payload whose compact
-  JSON text exceeds that many UTF-8 bytes is replaced by a string: its first `trim_payload_size` bytes cut
-  back to a character boundary, followed by `…(trimmed N bytes)…`, where `N` is the number of bytes cut off.
-  Headers and trailers are never trimmed; a negative or non-integer limit is rejected.
+- **WSM-OBS-010** `Exchange.as_dict(trim_payload_size=None, *, payload=None)` (TypeScript `asDict({ trimPayloadSize,
+  payload })`) MUST return a new JSON-ready structure with the keys, in order, `ts`, `conn`, `stream`, `opened_by`,
+  `oneway`, `request`, `response`, `outcome`, `reset_by`, `code`, `reason`, `first_response_ms`, `duration_ms`, and per
+  side `headers`, `payloads`, `payload_count`, `bytes`, `trailers`, `ended`. `ts` is `started_at` in ISO 8601 UTC with
+  milliseconds and `Z`; the two durations are milliseconds rounded to three decimals. Binary values in headers, payloads
+  and trailers become base64 strings. A `payload` hook is called as `payload(value, side)` for every recorded payload,
+  in order, with a JSON-ready copy of the payload and `side` `"request"` or `"response"`; the value it returns takes the
+  payload's place and is what trimming measures. With a `trim_payload_size`, a payload whose compact JSON text exceeds
+  that many UTF-8 bytes is replaced by a string: its first `trim_payload_size` bytes cut back to a character boundary,
+  followed by `…(trimmed N bytes)…`, where `N` is the number of bytes cut off. Headers and trailers are never trimmed; a
+  negative or non-integer limit is rejected.
 - **WSM-OBS-011** Both reference implementations MUST produce the same `as_dict` output for the same
   exchange. `on_exchange` hands payloads to application code; the peer itself still logs none (WSM-OBS-002).
+- **WSM-OBS-012** `ExchangeSide.bytes` MUST be the sum, over every payload the side sent (all `payload_count`
+  of them, regardless of `max_payloads`), of the payload's length encoded by the connection's codec on its own
+  (`encode_payload`): UTF-8 bytes of the JSON text under `json`, MessagePack bytes under `msgpack`. This is
+  the payload's size in its frame, or the total of its fragments (WSM-FRG-011). Frame envelopes, headers and
+  trailers do not count. A received payload is measured as this peer's codec encodes the decoded value; a
+  payload the codec cannot encode counts 0.
 
 ### 5.11 `WSM-PKG-` — packaging
 

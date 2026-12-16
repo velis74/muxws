@@ -358,7 +358,7 @@ class Peer:
         stream.oneway = oneway
         end = end or oneway
         if self._exchange_handlers:
-            record = stream._exchange = ExchangeRecorder(self.id, self._exchange_limit)
+            record = stream._exchange = ExchangeRecorder(self.id, self._codec, self._exchange_limit)
             record.request.headers = headers
             record.request.ended = end
             if payload is not ABSENT:
@@ -822,7 +822,7 @@ class Peer:
         # A oneway open carries `end` whether or not the frame says so (WSM-FRM-020).
         stream.state = StreamState.HALF_CLOSED_REMOTE if frame.end or frame.oneway else StreamState.OPEN
         if self._exchange_handlers:
-            record = stream._exchange = ExchangeRecorder(self.id, self._exchange_limit)
+            record = stream._exchange = ExchangeRecorder(self.id, self._codec, self._exchange_limit)
             record.request.headers = frame.headers
             record.request.ended = stream.state is StreamState.HALF_CLOSED_REMOTE
         if stream.state is StreamState.HALF_CLOSED_REMOTE:

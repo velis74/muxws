@@ -5,7 +5,9 @@
  * fragments. Durations are milliseconds.
  */
 
+import type { Codec } from './codec';
 import { ConnectionLost, type StreamReset } from './errors';
+import { encodedLength } from './fragment';
 
 /** How a stream ended: both sides ended, a reset, or a lost socket. */
 export type ExchangeOutcome = 'ok' | 'reset' | 'lost';
@@ -25,7 +27,15 @@ export interface ExchangeSide {
   readonly trailers: Record<string, unknown> | null;
   /** Whether the side sent `end`. */
   readonly ended: boolean;
+  /** Encoded size of all `payloadCount` payloads under the connection's codec, in bytes. */
+  readonly bytes: number;
 }
+
+/** A side as `Exchange`'s constructor takes it: `bytes` defaults to 0. */
+export type ExchangeSideInit = Omit<ExchangeSide, 'bytes'> & { readonly bytes?: number };
+
+/** Which side of an exchange a payload belongs to. */
+export type ExchangeSideName = 'request' | 'response';
 
 /** `onExchange()`'s options object. */
 export interface ExchangeOptions {
@@ -37,6 +47,11 @@ export interface ExchangeOptions {
 export interface ExchangeDictOptions {
   /** The UTF-8 byte length above which a payload's JSON text is trimmed; `null` (default) for no trimming. */
   trimPayloadSize?: number | null;
+  /**
+   * Called with a JSON-ready copy of each payload, which it may change in place, and its side; returns the value
+   * the record holds. Runs before trimming.
+   */
+  payload?: ((value: unknown, side: ExchangeSideName) => unknown) | null;
 }
 
 /** One side of `asDict()`'s result. */
@@ -44,6 +59,7 @@ export type ExchangeSideDict = {
   headers: Record<string, unknown> | null;
   payloads: unknown[];
   payload_count: number;
+  bytes: number;
   trailers: Record<string, unknown> | null;
   ended: boolean;
 };
@@ -75,8 +91,8 @@ export interface ExchangeInit {
   stream: number;
   openedBy: ExchangeParty;
   oneway: boolean;
-  request: ExchangeSide;
-  response: ExchangeSide;
+  request: ExchangeSideInit;
+  response: ExchangeSideInit;
   outcome: ExchangeOutcome;
   resetBy: ExchangeParty | null;
   code: number | null;
@@ -122,8 +138,8 @@ export class Exchange {
     this.stream = init.stream;
     this.openedBy = init.openedBy;
     this.oneway = init.oneway;
-    this.request = Object.freeze({ ...init.request, payloads: Object.freeze([...init.request.payloads]) });
-    this.response = Object.freeze({ ...init.response, payloads: Object.freeze([...init.response.payloads]) });
+    this.request = frozenSide(init.request);
+    this.response = frozenSide(init.response);
     this.outcome = init.outcome;
     this.resetBy = init.resetBy;
     this.code = init.code;
@@ -135,8 +151,9 @@ export class Exchange {
   }
 
   /**
-   * A fresh JSON-ready object. Binary values become base64 strings; with `trimPayloadSize`, a payload
-   * whose JSON text is longer than that many UTF-8 bytes is replaced by its trimmed text.
+   * A fresh JSON-ready object. Binary values become base64 strings; the `payload` hook maps each payload, then,
+   * with `trimPayloadSize`, a payload whose JSON text is longer than that many UTF-8 bytes is replaced by its
+   * trimmed text.
    *
    * Throws `RangeError` for a negative or non-integer `trimPayloadSize`.
    */
@@ -151,8 +168,8 @@ export class Exchange {
       stream: this.stream,
       opened_by: this.openedBy,
       oneway: this.oneway,
-      request: sideDict(this.request, limit),
-      response: sideDict(this.response, limit),
+      request: sideDict(this.request, 'request', limit, options.payload ?? null),
+      response: sideDict(this.response, 'response', limit, options.payload ?? null),
       outcome: this.outcome,
       reset_by: this.resetBy,
       code: this.code,
@@ -167,14 +184,24 @@ function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function sideDict(side: ExchangeSide, limit: number | null): ExchangeSideDict {
+function frozenSide(side: ExchangeSideInit): ExchangeSide {
+  return Object.freeze({ ...side, payloads: Object.freeze([...side.payloads]), bytes: side.bytes ?? 0 });
+}
+
+function sideDict(
+  side: ExchangeSide,
+  name: ExchangeSideName,
+  limit: number | null,
+  hook: ((value: unknown, side: ExchangeSideName) => unknown) | null,
+): ExchangeSideDict {
   return {
     headers: side.headers === null ? null : (jsonReady(side.headers) as Record<string, unknown>),
     payloads: side.payloads.map((payload) => {
-      const ready = jsonReady(payload);
+      const ready = hook === null ? jsonReady(payload) : hook(jsonReady(payload), name);
       return limit === null ? ready : trimmed(ready, limit);
     }),
     payload_count: side.payloadCount,
+    bytes: side.bytes,
     trailers: side.trailers === null ? null : (jsonReady(side.trailers) as Record<string, unknown>),
     ended: side.ended,
   };
@@ -256,18 +283,33 @@ export function checkMaxPayloads(maxPayloads: number | null): void {
   }
 }
 
+/** Byte length of `value` encoded by `codec`; 0 for a payload the codec cannot encode. */
+function payloadSize(codec: Codec, value: unknown): number {
+  try {
+    return encodedLength(codec.encodePayload(value));
+  } catch {
+    // Such a payload is never sent: its frame fails the stream.
+    return 0;
+  }
+}
+
 /** @internal What one side has sent so far. */
 export class SideRecord {
   headers: Record<string, unknown> | null = null;
   readonly payloads: unknown[] = [];
   payloadCount = 0;
+  bytes = 0;
   trailers: Record<string, unknown> | null = null;
   ended = false;
 
-  constructor(private readonly limit: number | null) {}
+  constructor(
+    private readonly codec: Codec,
+    private readonly limit: number | null,
+  ) {}
 
   payload(value: unknown): void {
     this.payloadCount += 1;
+    this.bytes += payloadSize(this.codec, value);
     if (this.limit === null || this.payloads.length < this.limit) this.payloads.push(value);
   }
 
@@ -292,10 +334,11 @@ export class ExchangeRecorder {
 
   constructor(
     private readonly conn: string,
+    codec: Codec,
     limit: number | null,
   ) {
-    this.local = new SideRecord(limit);
-    this.remote = new SideRecord(limit);
+    this.local = new SideRecord(codec, limit);
+    this.remote = new SideRecord(codec, limit);
   }
 
   /** Stamp the answering side's first `data` frame; later calls are ignored. */
@@ -344,5 +387,6 @@ function sideOf(record: SideRecord): ExchangeSide {
     payloadCount: record.payloadCount,
     trailers: record.trailers,
     ended: record.ended,
+    bytes: record.bytes,
   };
 }

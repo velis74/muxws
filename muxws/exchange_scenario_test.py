@@ -41,7 +41,7 @@ EXCHANGE_KEYS = [
     "first_response_ms",
     "duration_ms",
 ]
-SIDE_KEYS = ["headers", "payloads", "payload_count", "trailers", "ended"]
+SIDE_KEYS = ["headers", "payloads", "payload_count", "bytes", "trailers", "ended"]
 TS_FORMAT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 HAS_MSGPACK = importlib.util.find_spec("msgpack") is not None
 
@@ -279,9 +279,27 @@ async def test_max_payloads_zero_reports_timing_and_outcome_without_payloads(mak
     assert exchange.request.payload_count == 1
     assert exchange.response.payloads == ()
     assert exchange.response.payload_count == 4
+    # `{"count":4}` is 11 bytes of JSON, each `{"row":N}` 9; headers and trailers are not counted.
+    assert exchange.request.bytes == 11
+    assert exchange.response.bytes == 4 * 9
     assert exchange.response.headers == {"kind": "rows"}
     assert exchange.response.trailers == {"rows": 4}
     assert exchange.duration >= 0
+
+
+async def test_bytes_of_a_fragmented_payload_are_its_encoded_size_on_both_peers(make_link):
+    on_client, on_server = Recorder(), Recorder()
+    link = await make_link(server=recording(unary_handler, on_server), client=recording(None, on_client))
+    payload = {"text": "é" * 50_000}
+
+    await link.client.request(payload)
+    [client_side] = await on_client.wait()
+    [server_side] = await on_server.wait()
+
+    # 2 bytes per `é`, plus `{"text":""}`: larger than one frame, so the payload crossed in fragments.
+    assert client_side.request.bytes == server_side.request.bytes == 100_011
+    # `{"answer":` and `}` around the request.
+    assert client_side.response.bytes == server_side.response.bytes == 100_011 + 11
 
 
 async def test_two_handlers_with_different_limits_each_receive_payloads_up_to_their_own_limit(make_link):
@@ -536,6 +554,7 @@ async def test_as_dict_has_a_fixed_key_order_and_json_ready_values(make_link):
         "headers": {"trace": "abc"},
         "payloads": [{"q": 1}],
         "payload_count": 1,
+        "bytes": 7,
         "trailers": None,
         "ended": True,
     }
@@ -643,6 +662,8 @@ async def test_as_dict_turns_bytes_into_base64_under_a_binary_codec(make_link):
     assert record["request"]["payloads"] == [expected]
     assert record["response"]["payloads"] == [expected]
     assert exchange.request.payloads == (payload,), "as_dict converted the recorded value in place"
+    # The MessagePack encoding: map 1, "blob" 5, bin 3 + 2, "parts" 6, array 1, bin 2 + 2, "text" 5.
+    assert exchange.request.bytes == exchange.response.bytes == 27
 
 
 # ---------------------------------------------------------------------------------------------- handler behaviour

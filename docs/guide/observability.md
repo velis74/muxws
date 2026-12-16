@@ -311,13 +311,16 @@ async def ws(websocket):
     await peer.serve()
 ```
 
+- `as_dict(payload=without_password)` calls `without_password(value, side)` for every payload, `side` being
+  `"request"` or `"response"`, before trimming: the hook receives the whole value even when the record holds
+  it trimmed. It receives a copy, so it changes it in place without changing the `Exchange`.
 - `as_dict(trim_payload_size=4096)` writes a payload longer than 4096 UTF-8 bytes of JSON as a string:
   its first 4096 bytes, then `…(trimmed N bytes)…`. Headers and trailers are never trimmed.
-- `as_dict()` returns a new structure, so the redaction function changes it in place without changing
-  the `Exchange`. A trimmed payload reaches it as a string; `without_secrets` replaces such a string
-  whole when it contains a `"password"` key.
+- Headers and trailers do not pass through the hook; `without_cookie` changes them in the record
+  `as_dict()` returned, which is a new structure.
 - `on_exchange(handler, max_payloads=100)` hands the handler at most 100 payloads per side;
-  `payload_count` in the record counts all of them.
+  `payload_count` in the record counts all of them, and `bytes` is their encoded size under the connection's
+  codec.
 - The handler runs on the event loop when the stream ends. The `app.muxws.exchanges` logger writes the
   line with whatever handlers the logging configuration gives it; the Django configuration
   [above](#django) gives it a `logging.FileHandler` with a `%(message)s` formatter. Without Django:
@@ -343,6 +346,7 @@ The same hook feeds metrics; `max_payloads=0` records no payloads at all:
 def measure(exchange):
     metrics.observe("muxws.stream_duration_seconds", exchange.duration)
     metrics.increment(f"muxws.streams.{exchange.outcome}")
+    metrics.observe("muxws.stream_payload_bytes", exchange.request.bytes + exchange.response.bytes)
 
 
 peer.on_exchange(measure, max_payloads=0)
@@ -354,6 +358,7 @@ peer.onExchange(
   (exchange) => {
     metrics.observe('muxws.stream_duration_ms', exchange.durationMs);
     metrics.increment(`muxws.streams.${exchange.outcome}`);
+    metrics.observe('muxws.stream_payload_bytes', exchange.request.bytes + exchange.response.bytes);
   },
   { maxPayloads: 0 },
 );
@@ -373,13 +378,13 @@ logExchanges(peer, file);
 ```
 
 A `fs.WriteStream` in append mode buffers the writes, so the handler returns without waiting for the
-disk. Durations in TypeScript are milliseconds (`durationMs`); the record is the same in both
-languages.
+disk. `asDict({ payload: redactPayload })` calls the hook as Python's `payload` does. Durations in
+TypeScript are milliseconds (`durationMs`); the record is the same in both languages.
 
 ### The record
 
 ```json
-{"ts":"2026-11-19T09:32:22.359Z","conn":"c42-0","stream":1,"opened_by":"local","oneway":false,"request":{"headers":{"trace":"4f1a"},"payloads":[{"action":"get_user","id":7}],"payload_count":1,"trailers":null,"ended":true},"response":{"headers":{"status":200},"payloads":[{"id":7,"name":"Ana"}],"payload_count":1,"trailers":null,"ended":true},"outcome":"ok","reset_by":null,"code":null,"reason":null,"first_response_ms":0.212,"duration_ms":0.255}
+{"ts":"2026-11-19T09:32:22.359Z","conn":"c42-0","stream":1,"opened_by":"local","oneway":false,"request":{"headers":{"trace":"4f1a"},"payloads":[{"action":"get_user","id":7}],"payload_count":1,"bytes":28,"trailers":null,"ended":true},"response":{"headers":{"status":200},"payloads":[{"id":7,"name":"Ana"}],"payload_count":1,"bytes":21,"trailers":null,"ended":true},"outcome":"ok","reset_by":null,"code":null,"reason":null,"first_response_ms":0.212,"duration_ms":0.255}
 ```
 
 | Key | Value |
@@ -388,7 +393,7 @@ languages.
 | `conn`, `stream` | `peer.id` of the connection and the stream id. |
 | `opened_by` | `"local"` when the logging peer opened the stream, `"remote"` when the other end did. |
 | `oneway` | `true` for a `notify()` stream. |
-| `request`, `response` | What the opening side and the other side sent: `headers`, `payloads`, `payload_count`, `trailers`, `ended`. |
+| `request`, `response` | What the opening side and the other side sent: `headers`, `payloads`, `payload_count`, `bytes` (encoded size of all payloads), `trailers`, `ended`. |
 | `outcome` | `"ok"`, `"reset"` or `"lost"`. |
 | `reset_by`, `code`, `reason` | Who reset the stream, and the code and reason of the `reset`; `null` unless `outcome` is `"reset"`. |
 | `first_response_ms`, `duration_ms` | Milliseconds from the creation of the stream to the answering side's first `data` frame (a `reset` does not count; `null` when there is none), and to its end. |

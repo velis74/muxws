@@ -61,7 +61,7 @@ def test_as_dict_key_order_timestamp_and_milliseconds():
         "first_response_ms",
         "duration_ms",
     ]
-    assert list(result["request"]) == ["headers", "payloads", "payload_count", "trailers", "ended"]
+    assert list(result["request"]) == ["headers", "payloads", "payload_count", "bytes", "trailers", "ended"]
     assert result["ts"] == "2026-11-19T09:32:22.359Z"
     assert result["first_response_ms"] == 1.234
     assert result["duration_ms"] == 250.0
@@ -102,6 +102,35 @@ def test_as_dict_is_a_fresh_structure():
     assert headers == {"auth": "token"}
     assert payload == {"user": {"pin": "x"}}
     assert exchange.request.payloads[0] is payload
+
+
+def test_payload_hook_redacts_a_copy_of_each_payload_before_trimming():
+    secret = {"password": "hunter2", "blob": b"\x00\x01", "text": "z" * 40}
+    original = dict(secret)
+    mask = "***"
+    exchange = _exchange(_side([secret, "plain"]), _side(["reply"]))
+    seen: list[tuple[object, str]] = []
+
+    def redact(value, side):
+        seen.append((value, side))
+        if isinstance(value, dict):
+            value["password"] = mask
+        return value
+
+    result = exchange.as_dict(trim_payload_size=30, payload=redact)
+
+    assert [side for _, side in seen] == ["request", "request", "response"]
+    assert seen[0][0]["blob"] == "AAE="
+    # The redacted payload is 82 bytes of compact JSON; the first 30 stay.
+    assert result["request"]["payloads"] == ['{"password":"***","blob":"AAE=…(trimmed 52 bytes)…', "plain"]
+    assert result["response"]["payloads"] == ["reply"]
+    assert exchange.request.payloads[0] is secret
+    assert secret == original
+
+
+def test_payload_hook_return_value_replaces_the_payload():
+    result = _exchange(_side([{"a": 1}])).as_dict(payload=lambda _value, _side: None)
+    assert result["request"]["payloads"] == [None]
 
 
 def test_trim_keeps_payloads_within_the_limit_as_values():

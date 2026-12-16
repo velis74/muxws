@@ -13,7 +13,14 @@ import { StreamState } from './stream';
 import { memoryPair } from './transports/memory';
 
 const ENCODER = new TextEncoder();
-const EMPTY_SIDE: ExchangeSide = { headers: null, payloads: [], payloadCount: 0, trailers: null, ended: true };
+const EMPTY_SIDE: ExchangeSide = {
+  headers: null,
+  payloads: [],
+  payloadCount: 0,
+  trailers: null,
+  ended: true,
+  bytes: 0,
+};
 
 function exchangeWith(overrides: Partial<ExchangeInit> = {}): Exchange {
   return new Exchange({
@@ -89,11 +96,41 @@ describe('Exchange.asDict', () => {
       'first_response_ms',
       'duration_ms',
     ]);
-    expect(Object.keys(result.request)).toEqual(['headers', 'payloads', 'payload_count', 'trailers', 'ended']);
+    expect(Object.keys(result.request)).toEqual(['headers', 'payloads', 'payload_count', 'bytes', 'trailers', 'ended']);
     expect(result.ts).toBe('2026-11-19T09:32:22.359Z');
     expect(result.first_response_ms).toBe(1.235);
     expect(result.duration_ms).toBe(2);
     expect(exchangeWith({ firstResponseMs: null }).asDict().first_response_ms).toBeNull();
+  });
+
+  it('runs the payload hook on a copy of each payload, before trimming', () => {
+    const secret = { password: 'hunter2', blob: new Uint8Array([0, 1]), text: 'z'.repeat(40) };
+    const exchange = exchangeWith({
+      request: { ...EMPTY_SIDE, payloads: [secret, 'plain'], payloadCount: 2 },
+      response: { ...EMPTY_SIDE, payloads: ['reply'], payloadCount: 1 },
+    });
+    const seen: [unknown, string][] = [];
+
+    const result = exchange.asDict({
+      trimPayloadSize: 30,
+      payload: (value, side) => {
+        seen.push([value, side]);
+        if (value !== null && typeof value === 'object') (value as Record<string, unknown>).password = '***';
+        return value;
+      },
+    });
+
+    expect(seen.map(([, side]) => side)).toEqual(['request', 'request', 'response']);
+    expect((seen[0][0] as Record<string, unknown>).blob).toBe('AAE=');
+    // The redacted payload is 82 bytes of compact JSON; the first 30 stay.
+    expect(result.request.payloads).toEqual(['{"password":"***","blob":"AAE=…(trimmed 52 bytes)…', 'plain']);
+    expect(result.response.payloads).toEqual(['reply']);
+    expect(exchange.request.payloads[0]).toBe(secret);
+    expect(secret.password).toBe('hunter2');
+  });
+
+  it('puts the value the payload hook returns in place of the payload', () => {
+    expect(withPayloads({ a: 1 }).asDict({ payload: () => null }).request.payloads).toEqual([null]);
   });
 
   it('cuts a trimmed payload back to a UTF-8 character boundary', () => {
