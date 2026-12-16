@@ -1016,8 +1016,10 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
   reassembly and decoding, never a fragment; a frame without a payload adds none.
 - **WSM-OBS-006** `outcome` MUST be `"ok"` when the stream closes without a reset (both sides ended, or a
   `oneway` stream closed), `"reset"` when either side reset it, a refusal and a handler error included, and
-  `"lost"` when the connection ended first (`ConnectionLost`). For `"reset"`, `reset_by` is `"local"` or
-  `"remote"` and `code` and `reason` are those of the `reset`; for the other outcomes all three are null.
+  `"lost"` when the connection ended first (`ConnectionLost`) or, on a stream that closed without a reset,
+  before every frame this peer queued on it was written (a `notify` whose `open` was still queued). For
+  `"reset"`, `reset_by` is `"local"` or `"remote"` and `code` and `reason` are those of the `reset`; for the
+  other outcomes all three are null.
 - **WSM-OBS-007** `started_at` MUST be the wall-clock time at which the `Stream` object was created.
   `first_response` (from creation to the answering side's first `data` frame, a `reset` not counted; null when it
   sent none) and

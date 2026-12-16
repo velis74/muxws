@@ -1909,10 +1909,11 @@ export class Peer {
     this.fireExchange(pending.stream, pending.recorder);
   }
 
-  /** Report every waiting exchange: the writer has dropped or will not write their frames. */
+  /** Report every waiting exchange as lost: the writer has dropped or will not write their frames. */
   private releaseAllExchanges(): void {
     for (const [streamId, pending] of [...this.pendingExchanges]) {
       this.pendingExchanges.delete(streamId);
+      pending.recorder.unwritten = true;
       this.fireExchange(pending.stream, pending.recorder);
     }
   }

@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An exchange whose stream closed without a reset but whose frames the connection ended before writing, such as a
+  `notify()` whose `open` was still queued, has the outcome `"lost"` instead of `"ok"` (WSM-OBS-006).
 - TypeScript `asDict()` copies a `Date`, a class instance or another non-plain object in a payload, header or
   trailer as `JSON.stringify` writes it, instead of holding it by reference, so the record is JSON-ready and a
   change to it does not reach the application's object.

@@ -1137,8 +1137,9 @@ what each side sent, how the stream ended and how long it took. Payloads are the
 and decoded, never fragments.
 
 It fires on every close path: both sides ended (`"ok"`), either side reset the stream, a refusal and a
-handler error included (`"reset"`), or the connection ended first (`"lost"`). A `notify()` stream fires
-when its `open` is written; a remote `oneway` stream fires when its handler returns or raises, or at
+handler error included (`"reset"`), or the connection ended first (`"lost"`), also before the frames this
+peer queued on a stream were written. A `notify()` stream fires when its `open` is written, or as `"lost"`
+when the connection ends before; a remote `oneway` stream fires when its handler returns or raises, or at
 once when it is dropped for a missing handler or a sent `goaway`. An `open` that gets no stream fires
 nothing: an `open` refused, or a `oneway` open dropped, at the concurrency limit.
 

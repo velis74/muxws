@@ -161,7 +161,17 @@ class SideRecord:
 class ExchangeRecorder:
     """The live record of one stream, from its creation until it leaves the peer's stream table."""
 
-    __slots__ = ("conn", "ended_at", "first_response", "request", "reset_by", "response", "started", "started_at")
+    __slots__ = (
+        "conn",
+        "ended_at",
+        "first_response",
+        "request",
+        "reset_by",
+        "response",
+        "started",
+        "started_at",
+        "unwritten",
+    )
 
     def __init__(self, conn: str, limit: int | None) -> None:
         self.conn = conn
@@ -174,6 +184,8 @@ class ExchangeRecorder:
         self.ended_at: float | None = None
         #: "local" or "remote" for a reset, None for a socket loss; read only when the stream was reset.
         self.reset_by: str | None = "local"
+        #: Whether the connection ended before every frame this peer queued on the stream was written.
+        self.unwritten = False
 
     def side(self, opener: bool) -> SideRecord:
         """The opener's side (`request`) when `opener` is true, else the answerer's (`response`)."""
@@ -197,6 +209,8 @@ class ExchangeRecorder:
                 reset_by = self.reset_by
                 code = int(cause.code)
                 reason = cause.reason
+        elif self.unwritten:
+            outcome = "lost"
         return Exchange(
             conn=self.conn,
             stream=stream.id,

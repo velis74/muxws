@@ -1327,9 +1327,11 @@ class Peer:
             self._fire_exchange(*self._pending_exchanges.pop(stream_id))
 
     def _release_all_exchanges(self) -> None:
-        """Report every waiting exchange: the writer has dropped or will not write their frames."""
+        """Report every waiting exchange as lost: the writer has dropped or will not write their frames."""
         while self._pending_exchanges:
-            self._fire_exchange(*self._pending_exchanges.pop(next(iter(self._pending_exchanges))))
+            stream, record = self._pending_exchanges.pop(next(iter(self._pending_exchanges)))
+            record.unwritten = True
+            self._fire_exchange(stream, record)
 
     def _recording_side(self, stream_id: int) -> SideRecord | None:
         """The record of what this peer sends on `stream_id`; None when the stream is not recorded."""

@@ -997,7 +997,7 @@ export class Exchange {
 | `oneway` | `bool` / `boolean` | required | True for a `notify()` stream (WSM-STM-040). |
 | `request` | `ExchangeSide` | required | What the side that opened the stream sent. |
 | `response` | `ExchangeSide` | required | What the other side sent. Empty for a `oneway` stream. |
-| `outcome` | `str` / `string` | required | `"ok"` when the stream closed without a reset, `"reset"` when either side reset it (a refusal and a handler error included), `"lost"` when the connection ended first (`ConnectionLost`). |
+| `outcome` | `str` / `string` | required | `"ok"` when the stream closed without a reset, `"reset"` when either side reset it (a refusal and a handler error included), `"lost"` when the connection ended first (`ConnectionLost`) or before every frame this peer queued on a stream that closed without a reset was written, such as a `notify()` whose `open` was still queued. |
 | `reset_by` / `resetBy` | `str \| None` / `string \| null` | required | For `"reset"`: `"local"` when this peer sent the `reset`, `"remote"` when it received it or a received `goaway` refused the stream. `None` / `null` otherwise. |
 | `code` | `int \| None` / `number \| null` | required | For `"reset"`: the [`ResetCode`](/api/errors) value. `None` / `null` otherwise. |
 | `reason` | `str \| None` / `string \| null` | required | For `"reset"`: the reason text of the `reset`. `None` / `null` otherwise. |

@@ -327,6 +327,8 @@ export class ExchangeRecorder {
 
   /** `performance.now()` at which the stream left the peer's stream table; `null` while it is live. */
   endedMs: number | null = null;
+  /** Whether the connection ended before every frame this peer queued on the stream was written. */
+  unwritten = false;
 
   constructor(
     private readonly conn: string,
@@ -355,6 +357,8 @@ export class ExchangeRecorder {
     let outcome: ExchangeOutcome = 'ok';
     if (this.cause !== 'normal') {
       outcome = this.resetBy === 'local' && this.cause instanceof ConnectionLost ? 'lost' : 'reset';
+    } else if (this.unwritten) {
+      outcome = 'lost';
     }
     const reset = outcome === 'reset' && this.cause !== 'normal' ? this.cause : null;
     return new Exchange({

@@ -7,9 +7,11 @@
 import { vi } from 'vitest';
 
 import { JsonCodec } from './codec';
+import { ConnectionClosed } from './errors';
 import { Exchange, type ExchangeInit, type ExchangeSide } from './exchange';
 import { Peer } from './peer';
 import { StreamState } from './stream';
+import type { SocketAdapter } from './transports';
 import { memoryPair } from './transports/memory';
 
 const ENCODER = new TextEncoder();
@@ -345,6 +347,39 @@ describe('peer.onExchange recording', () => {
 
     expect(late).toHaveLength(1);
     expect(late[0]?.request).toMatchObject({ payloads: ['a'], payloadCount: 2 });
+  });
+
+  it.each(['close', 'death'])('reports a notify whose open was never written as lost (%s)', async (end) => {
+    let sent = 0;
+    let closeSocket = (): void => undefined;
+    const closed = new Promise<never>((_resolve, reject) => {
+      closeSocket = () => reject(new ConnectionClosed('gone', { code: 1006 }));
+    });
+    // Takes the first message, then holds every later send until the end of the test.
+    const socket: SocketAdapter = {
+      sendText: () => (sent++ === 0 ? undefined : new Promise<void>(() => undefined)),
+      sendBytes: () => undefined,
+      receive: () => closed,
+      close: () => closeSocket(),
+    };
+    const peer = new Peer(socket, { codec: new JsonCodec(), isDialer: true });
+    const events: unknown[] = [];
+    peer.onExchange((exchange) => events.push([exchange.stream, exchange.outcome, exchange.request.bytes]));
+    peer.onClose(() => events.push('closed'));
+    void peer.serve().catch(() => undefined);
+
+    void peer.open('first', { end: true }).catch(() => undefined);
+    await settle();
+    await peer.notify({ n: 1 });
+    await settle();
+    expect(events).toEqual([]);
+
+    if (end === 'close') await peer.close({ drainMs: 50 });
+    else closeSocket();
+    await settle();
+
+    // The first stream's open (7 bytes) was written; its answer never came. The notify's open was not written.
+    expect(events).toEqual([[3, 'lost', 0], [1, 'lost', 7], 'closed']);
   });
 
   it('logs a handler that throws, runs the other handlers and does not affect the stream or connection', async () => {

@@ -20,7 +20,7 @@ import websockets
 import muxws
 
 from muxws import Exchange
-from muxws.errors import RemoteError, ResetCode, StreamRefused, StreamReset
+from muxws.errors import ConnectionClosed, RemoteError, ResetCode, StreamRefused, StreamReset
 from muxws.frames import Frame
 from muxws.peer import Peer
 from muxws.stream import Stream
@@ -532,6 +532,56 @@ async def test_notify_is_reported_as_a_oneway_exchange_on_both_peers(make_link):
         assert exchange.response.payload_count == 0
         assert exchange.response.ended is False
         assert exchange.first_response is None
+
+
+class StuckSocket:
+    """Accepts the first message, then holds every later send until the socket closes."""
+
+    subprotocol = "muxws.v1.json"
+
+    def __init__(self) -> None:
+        self.sent = 0
+        self.closed = asyncio.Event()
+
+    async def send_text(self, _message: str) -> None:
+        self.sent += 1
+        if self.sent > 1:
+            await asyncio.Event().wait()
+
+    async def send_bytes(self, _message: bytes) -> None:
+        raise AssertionError("json sends text")
+
+    async def receive(self) -> str:
+        await self.closed.wait()
+        raise ConnectionClosed("gone", code=1006)
+
+    async def close(self, _code: int = 1000, _reason: str = "") -> None:
+        self.closed.set()
+
+
+@pytest.mark.parametrize("end", ["close", "death"])
+async def test_a_notify_whose_open_was_never_written_is_lost(end):
+    socket = StuckSocket()
+    peer = Peer(socket, codec=muxws.get_codec("json"), is_dialer=True)
+    events: list[tuple[Any, ...]] = []
+    peer.on_exchange(lambda exchange: events.append((exchange.stream, exchange.outcome, exchange.request.bytes)))
+    peer.on_close(lambda _reason: events.append(("closed",)))
+    serving = asyncio.create_task(peer.serve())
+
+    peer.open("first", end=True)
+    await asyncio.sleep(0.01)
+    await peer.notify({"n": 1})
+    await asyncio.sleep(0.01)
+    assert events == [], "a oneway exchange fires once its frames are written or dropped"
+
+    if end == "close":
+        await asyncio.wait_for(peer.close(drain=0.1), 5.0)
+    else:
+        socket.closed.set()
+    await asyncio.wait_for(serving, 5.0)
+
+    # The first stream's open (7 bytes) was written; its answer never came. The notify's open was not written.
+    assert events == [(3, "lost", 0), (1, "lost", 7), ("closed",)]
 
 
 # ---------------------------------------------------------------------------------------------- timing
