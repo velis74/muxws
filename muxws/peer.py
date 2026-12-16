@@ -10,7 +10,6 @@ import random
 import time
 
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, TYPE_CHECKING
 
@@ -135,8 +134,6 @@ class Peer:
         self._exchange_limit: int | None = 0
         #: Closed streams whose exchange waits for their queued frames to be written or dropped, by id.
         self._pending_exchanges: dict[int, tuple[Stream, ExchangeRecorder]] = {}
-        #: The last message the read loop received, for the payload bytes of its frame.
-        self._received_message: str | bytes = b""
         #: Keyed by one token per registration: a function registered twice is two registrations, and
         #: each unregister function removes only its own. `_adopt_socket` does not clear them; they
         #: belong to the `Peer`, not to its connection (WSM-API-026).
@@ -477,12 +474,14 @@ class Peer:
                     await self._socket.send_bytes(encoded)  # type: ignore[arg-type]
                 else:
                     await self._socket.send_text(encoded)  # type: ignore[arg-type]
-                if frame.stream is not None:
-                    self._count_written(frame, encoded)
+                # Exchange bookkeeping only while a handler is registered or an exchange waits.
+                recording = frame.stream is not None and bool(self._exchange_handlers or self._pending_exchanges)
+                if recording:
+                    self._count_written(frame)
                 # Fragment n+1 is sliced after fragment n has reached the socket (WSM-FRG-018).
                 self._writer.advance(frame.stream if frame.stream is not None else CONNECTION_LANE)
-                if frame.stream is not None:
-                    self._release_exchange(frame.stream)
+                if recording:
+                    self._release_exchange(frame.stream)  # type: ignore[arg-type]
                 # One event-loop turn per frame (WSM-INV-004): neither `next_frame()` nor a socket with
                 # buffer space suspends, so without it other streams' frames would not interleave.
                 await asyncio.sleep(0)
@@ -563,7 +562,6 @@ class Peer:
             while True:
                 try:
                     message = await self._socket.receive()
-                    self._received_message = message
                 except ConnectionClosed as exc:
                     self._die(exc)
                     return
@@ -835,7 +833,7 @@ class Peer:
             record = stream._exchange = ExchangeRecorder(self.id, self._exchange_limit)
             record.request.headers = frame.headers
             record.request.ended = stream.state is StreamState.HALF_CLOSED_REMOTE
-            record.request.size += self._payload_bytes(frame, self._received_message)
+            record.request.size += self._payload_bytes(frame)
         if stream.state is StreamState.HALF_CLOSED_REMOTE:
             stream._opened_with_end()
         self._streams[stream_id] = stream
@@ -864,7 +862,7 @@ class Peer:
     async def _continue_open(self, stream: Stream, frame: Frame) -> bool:
         """A later fragment of an opening payload: not a second open (WSM-STM-031)."""
         if stream._exchange is not None:
-            stream._exchange.request.size += self._payload_bytes(frame, self._received_message)
+            stream._exchange.request.size += self._payload_bytes(frame)
         if not await self._within_payload_cap(stream, frame):
             return True
         payload = await self._reassemble(stream, frame)
@@ -1043,7 +1041,7 @@ class Peer:
             self._intercept_incoming(stream, stream.reply_headers)
 
         if stream._exchange is not None:
-            stream._exchange.side(not stream.local).size += self._payload_bytes(frame, self._received_message)
+            stream._exchange.side(not stream.local).size += self._payload_bytes(frame)
 
         if stream._assembler.in_progress and frame.fragment is None:
             await self._reset_stream(
@@ -1344,26 +1342,29 @@ class Peer:
             stream, record = pending
         return record.side(stream.local)  # type: ignore[union-attr]
 
-    def _count_written(self, frame: Frame, encoded: str | bytes) -> None:
-        """Add the payload bytes of a written `open` or `data` frame, encoded as `encoded`, to its stream's record."""
+    def _count_written(self, frame: Frame) -> None:
+        """Add the payload bytes of a written `open` or `data` frame to its stream's record."""
         if frame.type not in ("open", "data"):
             return
         side = self._recording_side(frame.stream)  # type: ignore[arg-type]
         if side is not None:
-            side.size += self._payload_bytes(frame, encoded)
+            side.size += self._payload_bytes(frame)
 
-    def _payload_bytes(self, frame: Frame, encoded: str | bytes) -> int:
-        """Payload bytes of an `open` or `data` frame encoded as `encoded` (WSM-OBS-012).
+    def _payload_bytes(self, frame: Frame) -> int:
+        """Payload bytes of an `open` or `data` frame (WSM-OBS-012).
 
-        A fragment's own length; for a whole payload, the message's length less the frame's envelope,
-        which is the frame encoded with a null payload less the null payload's length.
+        A fragment's own length; a whole payload, which fits in one frame, encoded again with
+        `encode_payload`. A payload `encode_payload` cannot encode counts 0: counting never fails the
+        read or write loop.
         """
         if frame.fragment is not None:
             return encoded_length(frame.fragment)
         if frame.payload is ABSENT:
             return 0
-        envelope = encoded_length(self._codec.encode(replace(frame, payload=None)))
-        return encoded_length(encoded) - envelope + encoded_length(self._codec.encode_payload(None))
+        try:
+            return encoded_length(self._codec.encode_payload(frame.payload))
+        except Exception:  # noqa: BLE001 - e.g. a decoded NaN or lone surrogate the codec does not encode
+            return 0
 
     def _fire_exchange(self, stream: Stream, record: ExchangeRecorder) -> None:
         """Call every `on_exchange` handler with the stream's exchange, cut to the handler's `max_payloads`."""

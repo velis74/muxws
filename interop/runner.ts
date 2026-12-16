@@ -184,7 +184,7 @@ function makeHandler(peer: Peer, state: ConnectionState): StreamHandler {
         throw new Error(`opened with neither an action nor the hello: ${JSON.stringify(payload)}`);
       }
     } else if (action === 'echo') {
-      await stream.reply({ echo: payload.value });
+      await stream.reply({ echo: payload.value }, payload.trailers === true ? { trailers: stream.headers } : {});
     } else if (action === 'export') {
       for (let index = 0; index < EXPORT_ROWS - 1; index += 1) {
         await stream.send({ row: index });
@@ -437,16 +437,18 @@ async function runTst004(peer: Peer, journal: Journal, pushes: any[], label: str
 }
 
 /**
- * Both peers report the same payload bytes per side of a stream (WSM-OBS-012). The numbers are written
- * differently by the two languages' codecs (`1` and `1.0`), and the second payload crosses in fragments in both
- * directions.
+ * Both peers report the same payload bytes per side of a stream (WSM-OBS-012). The headers and trailers hold
+ * numbers the two languages' codecs write differently (`1` and `1.0`); they count nothing. The payloads hold none, as
+ * a payload counts its encoding under each peer's codec. The second payload crosses in fragments in both directions.
  */
 async function runExchangeBytes(peer: Peer, label: string): Promise<void> {
   const recorded = new Map<number, SideBytes>();
   peer.onExchange((exchange) => recordBytes(recorded, exchange), { maxPayloads: 0 });
-  const values = [{ f: 1.0, big: 1e21, small: 1e-7, neg: -0, s: 'é' }, 'š'.repeat(40_000)];
+  const numbers = { f: 1.0, big: 1e21, small: 1e-7, neg: -0 };
+  const values = [{ n: 1, s: 'é' }, 'š'.repeat(40_000)];
   for (const value of values) {
-    const stream = peer.open({ action: 'echo', value }, { end: true });
+    // The acceptor's echo ends with the request's headers as trailers.
+    const stream = peer.open({ action: 'echo', value, trailers: true }, { headers: numbers, end: true });
     await stream;
     const own = await recordedBytes(recorded, stream.id);
     const remote = await peer.request({ action: 'exchange-bytes', stream: stream.id });

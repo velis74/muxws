@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import json
 import logging
 import re
 
@@ -320,6 +321,37 @@ async def test_bytes_count_written_frames_only_and_a_payload_a_reset_drops_count
     assert exchange.request.payload_count == 2
     # `"x"`, on the `open` that a reset does not drop (WSM-STM-003).
     assert exchange.request.bytes == 3
+
+
+@pytest.mark.parametrize(
+    ("message", "payload_bytes"),
+    [
+        ('{"type":"open","stream":1,"end":true,"headers":{"x":NaN},"payload":1}', 1),
+        ('{"type":"open","stream":1,"end":true,"headers":{"x":"\\ud800"},"payload":1}', 1),
+        ('{"type":"open","stream":1,"end":true,"headers":{"a":1e-7,"b":1e-7},"payload":1}', 1),
+        ('{"type":"open","stream":1,"end":true,"payload":"\\ud800"}', 0),
+    ],
+    ids=["nan-header", "lone-surrogate-header", "js-number-header", "unencodable-payload"],
+)
+async def test_counting_a_received_frame_the_codec_cannot_encode_again_keeps_the_connection(message, payload_bytes):
+    """Headers do not count; a payload `encode_payload` cannot encode counts nothing (WSM-OBS-012)."""
+    on_server = Recorder()
+
+    async def handle(connection: Any) -> None:
+        peer = await muxws.accept(WebsocketsSocket(connection), codec=muxws.get_codec("json"))
+        recording(lambda _payload, stream: stream.reply("ok"), on_server)(peer)
+        await peer.serve()
+
+    async with websockets.serve(handle, "127.0.0.1", 0, select_subprotocol=muxws.select_subprotocol) as service:
+        port = service.sockets[0].getsockname()[1]
+        async with websockets.connect(f"ws://127.0.0.1:{port}", subprotocols=offer("json")) as connection:
+            await connection.send(message)
+            reply = json.loads(await asyncio.wait_for(connection.recv(), 3.0))
+            [exchange] = await on_server.wait()
+
+    assert reply == {"type": "data", "stream": 1, "end": True, "payload": "ok"}
+    assert exchange.outcome == "ok"
+    assert exchange.request.bytes == payload_bytes
 
 
 async def test_two_handlers_with_different_limits_each_receive_payloads_up_to_their_own_limit(make_link):

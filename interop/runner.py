@@ -128,7 +128,8 @@ def make_handler(peer: muxws.Peer, state: dict[str, Any]) -> Any:
                 raise ValueError(f"opened with neither an action nor the hello: {payload!r}")
 
         elif action == "echo":
-            await stream.reply({"echo": payload.get("value")})
+            trailers = stream.headers if payload.get("trailers") else None
+            await stream.reply({"echo": payload.get("value")}, trailers=trailers)
 
         elif action == "export":
             for index in range(EXPORT_ROWS - 1):
@@ -361,14 +362,17 @@ async def recorded_bytes(recorded: dict[int, dict[str, int]], stream_id: int) ->
 async def run_exchange_bytes(peer: muxws.Peer, *, label: str) -> None:
     """Both peers report the same payload bytes per side of a stream (WSM-OBS-012).
 
-    The numbers are written differently by the two languages' codecs (`1.0` and `1`), and the second
-    payload crosses in fragments in both directions.
+    The headers and trailers hold numbers the two languages' codecs write differently (`1.0` and `1`);
+    they count nothing. The payloads hold none, as a payload counts its encoding under each peer's codec.
+    The second payload crosses in fragments in both directions.
     """
     recorded: dict[int, dict[str, int]] = {}
     peer.on_exchange(lambda exchange: record_bytes(recorded, exchange), max_payloads=0)
-    values = [{"f": 1.0, "big": 1e21, "small": 1e-7, "neg": -0.0, "s": "é"}, "š" * 40_000]
+    numbers = {"f": 1.0, "big": 1e21, "small": 1e-7, "neg": -0.0}
+    values = [{"n": 1, "s": "é"}, "š" * 40_000]
     for value in values:
-        stream = peer.open({"action": "echo", "value": value}, end=True)
+        # The acceptor's echo ends with the request's headers as trailers.
+        stream = peer.open({"action": "echo", "value": value, "trailers": True}, headers=numbers, end=True)
         await stream.result()
         own = await recorded_bytes(recorded, stream.id)
         remote = await peer.request({"action": "exchange-bytes", "stream": stream.id})

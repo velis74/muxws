@@ -1047,15 +1047,18 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
   Headers and trailers are never trimmed; a negative or non-integer limit is rejected.
 - **WSM-OBS-011** Both reference implementations MUST produce the same `as_dict` output for the same
   exchange. `on_exchange` hands payloads to application code; the peer itself still logs none (WSM-OBS-002).
-- **WSM-OBS-012** `ExchangeSide.bytes` MUST be the sum of the payload bytes of the side's `open` and `data`
-  frames on the wire, regardless of `max_payloads`: for this peer's side the frames it wrote, for the remote's
-  side the frames it received. A fragment counts the encoded length of its `fragment` value (WSM-FRG-002). A
-  frame with a whole payload counts the message's encoded length less that of its envelope, which is the same
-  frame encoded by this peer's codec with a null payload, less the length of a null payload
-  (`encode_payload(None)`). A frame without a payload, headers, trailers and `reset` frames count nothing, and
-  a payload dropped before it was written counts nothing. The peer MUST NOT encode a payload a second time to
-  count it. Both peers report the same `bytes` for a side of a stream when they encode its envelopes, headers
-  and trailers included, to the same length and no frame was lost with the connection.
+- **WSM-OBS-012** `ExchangeSide.bytes` MUST be the encoded size of the side's payloads under this peer's codec,
+  fragments as sent, regardless of `max_payloads`: for this peer's side the payloads of the `open` and `data`
+  frames it wrote, counted when written, for the remote's side those of the frames it received, counted on
+  receipt. A fragment counts the encoded length of its `fragment` value (WSM-FRG-002). A whole payload counts
+  the encoded length of `encode_payload(payload)`; it fits in one frame, so the cost is bounded, and the peer
+  computes it only for a recorded stream. A payload `encode_payload` cannot encode adds nothing, and counting
+  MUST NOT fail the read or write loop. A frame without a payload, envelopes, headers, trailers and `reset`
+  frames count nothing, and a payload dropped before it was written counts nothing. A peer with no handler
+  registered and no exchange waiting for its frames MUST do no exchange bookkeeping per written frame. Both
+  peers report the same `bytes` for a side of a stream when their codecs encode its payloads to the same length
+  and no frame was lost with the connection; the two reference implementations can write a number differently
+  (JSON `1.0` and `1`).
 
 ### 5.11 `WSM-PKG-` — packaging
 

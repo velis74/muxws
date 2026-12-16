@@ -18,9 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   receives the whole value of a payload the record holds trimmed (WSM-OBS-010). TypeScript exports
   `ExchangeSideName`.
 - `ExchangeSide.bytes` (TypeScript `bytes`, optional in the `ExchangeSide` interface and always set on an
-  `Exchange`'s sides), also `bytes` in each side of the `as_dict` record: the payload bytes of the side's frames
-  on the wire, written by this peer or received from the remote; frame envelopes, headers and trailers not
-  counted. Both peers report the same number (WSM-OBS-012).
+  `Exchange`'s sides), also `bytes` in each side of the `as_dict` record: the encoded size of the side's payloads
+  under the peer's codec, fragments as sent, written by this peer or received from the remote; frame envelopes,
+  headers and trailers not counted. Both peers report the same number when they encode the payloads to the same
+  length; Python and TypeScript can write a number differently (JSON `1.0` and `1`) (WSM-OBS-012).
 
 ### Changed
 
