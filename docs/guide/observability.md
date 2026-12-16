@@ -313,16 +313,18 @@ async def ws(websocket):
 
 - `as_dict(payload=without_password)` calls `without_password(value, side)` for every payload, `side` being
   `"request"` or `"response"`, before trimming: the hook receives the whole value even when the record holds
-  it trimmed. It receives a copy, so it changes it in place without changing the `Exchange`.
+  it trimmed. It receives a copy, so it changes it in place without changing the `Exchange`; returning
+  `None` keeps the changed copy, and any other return value replaces it.
 - `as_dict(trim_payload_size=4096)` writes a payload longer than 4096 UTF-8 bytes of JSON as a string:
   its first 4096 bytes, then `…(trimmed N bytes)…`. Headers and trailers are never trimmed.
 - Headers and trailers do not pass through the hook; `without_cookie` changes them in the record
   `as_dict()` returned, which is a new structure.
 - `on_exchange(handler, max_payloads=100)` hands the handler at most 100 payloads per side;
-  `payload_count` in the record counts all of them, and `bytes` is their encoded size under the connection's
-  codec.
-- The handler runs on the event loop when the stream ends. The `app.muxws.exchanges` logger writes the
-  line with whatever handlers the logging configuration gives it; the Django configuration
+  `payload_count` in the record counts all of them, and `bytes` is their size on the wire, envelopes not
+  counted; both peers report the same `bytes` for a side.
+- The handler runs on the event loop when the stream ends and its last frames have been written. The
+  `app.muxws.exchanges` logger writes the line with whatever handlers the logging configuration gives it; the
+  Django configuration
   [above](#django) gives it a `logging.FileHandler` with a `%(message)s` formatter. Without Django:
 
 ```python
@@ -393,7 +395,7 @@ TypeScript are milliseconds (`durationMs`); the record is the same in both langu
 | `conn`, `stream` | `peer.id` of the connection and the stream id. |
 | `opened_by` | `"local"` when the logging peer opened the stream, `"remote"` when the other end did. |
 | `oneway` | `true` for a `notify()` stream. |
-| `request`, `response` | What the opening side and the other side sent: `headers`, `payloads`, `payload_count`, `bytes` (encoded size of all payloads), `trailers`, `ended`. |
+| `request`, `response` | What the opening side and the other side sent: `headers`, `payloads`, `payload_count`, `bytes` (payload bytes of the side's frames on the wire), `trailers`, `ended`. |
 | `outcome` | `"ok"`, `"reset"` or `"lost"`. |
 | `reset_by`, `code`, `reason` | Who reset the stream, and the code and reason of the `reset`; `null` unless `outcome` is `"reset"`. |
 | `first_response_ms`, `duration_ms` | Milliseconds from the creation of the stream to the answering side's first `data` frame (a `reset` does not count; `null` when there is none), and to its end. |

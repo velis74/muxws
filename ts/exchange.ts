@@ -5,9 +5,7 @@
  * fragments. Durations are milliseconds.
  */
 
-import type { Codec } from './codec';
 import { ConnectionLost, type StreamReset } from './errors';
-import { encodedLength } from './fragment';
 
 /** How a stream ended: both sides ended, a reset, or a lost socket. */
 export type ExchangeOutcome = 'ok' | 'reset' | 'lost';
@@ -27,12 +25,12 @@ export interface ExchangeSide {
   readonly trailers: Record<string, unknown> | null;
   /** Whether the side sent `end`. */
   readonly ended: boolean;
-  /** Encoded size of all `payloadCount` payloads under the connection's codec, in bytes. */
-  readonly bytes: number;
+  /**
+   * Payload bytes of the side's frames on the wire: what this peer wrote, or what it received. Always set on an
+   * `Exchange`'s sides; `Exchange`'s constructor takes 0 for a side without it.
+   */
+  readonly bytes?: number;
 }
-
-/** A side as `Exchange`'s constructor takes it: `bytes` defaults to 0. */
-export type ExchangeSideInit = Omit<ExchangeSide, 'bytes'> & { readonly bytes?: number };
 
 /** Which side of an exchange a payload belongs to. */
 export type ExchangeSideName = 'request' | 'response';
@@ -48,8 +46,9 @@ export interface ExchangeDictOptions {
   /** The UTF-8 byte length above which a payload's JSON text is trimmed; `null` (default) for no trimming. */
   trimPayloadSize?: number | null;
   /**
-   * Called with a JSON-ready copy of each payload, which it may change in place, and its side; returns the value
-   * the record holds. Runs before trimming.
+   * Called with a JSON-ready copy of each payload and its side, before trimming. It may change the copy in place
+   * and return `undefined` (or `null`), which keeps the copy, or return the value the record holds instead; that
+   * value is made JSON-ready as the payload is.
    */
   payload?: ((value: unknown, side: ExchangeSideName) => unknown) | null;
 }
@@ -91,8 +90,8 @@ export interface ExchangeInit {
   stream: number;
   openedBy: ExchangeParty;
   oneway: boolean;
-  request: ExchangeSideInit;
-  response: ExchangeSideInit;
+  request: ExchangeSide;
+  response: ExchangeSide;
   outcome: ExchangeOutcome;
   resetBy: ExchangeParty | null;
   code: number | null;
@@ -113,9 +112,9 @@ export class Exchange {
   readonly openedBy: ExchangeParty;
   readonly oneway: boolean;
   /** What the side that opened the stream sent. */
-  readonly request: ExchangeSide;
+  readonly request: Required<ExchangeSide>;
   /** What the other side sent. */
-  readonly response: ExchangeSide;
+  readonly response: Required<ExchangeSide>;
   readonly outcome: ExchangeOutcome;
   /** Who sent or caused the reset; `null` unless `outcome` is `'reset'`. */
   readonly resetBy: ExchangeParty | null;
@@ -184,12 +183,12 @@ function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function frozenSide(side: ExchangeSideInit): ExchangeSide {
+function frozenSide(side: ExchangeSide): Required<ExchangeSide> {
   return Object.freeze({ ...side, payloads: Object.freeze([...side.payloads]), bytes: side.bytes ?? 0 });
 }
 
 function sideDict(
-  side: ExchangeSide,
+  side: Required<ExchangeSide>,
   name: ExchangeSideName,
   limit: number | null,
   hook: ((value: unknown, side: ExchangeSideName) => unknown) | null,
@@ -197,7 +196,7 @@ function sideDict(
   return {
     headers: side.headers === null ? null : (jsonReady(side.headers) as Record<string, unknown>),
     payloads: side.payloads.map((payload) => {
-      const ready = hook === null ? jsonReady(payload) : hook(jsonReady(payload), name);
+      const ready = hook === null ? jsonReady(payload) : hooked(hook, jsonReady(payload), name);
       return limit === null ? ready : trimmed(ready, limit);
     }),
     payload_count: side.payloadCount,
@@ -207,21 +206,25 @@ function sideDict(
   };
 }
 
-/** A copy of `value` with arrays and plain objects copied and binary values as base64 strings. */
+/** The hook's result for `value`: `value` itself, changed in place, when the hook returns `undefined` or `null`. */
+function hooked(hook: (value: unknown, side: ExchangeSideName) => unknown, value: unknown, name: ExchangeSideName) {
+  const result = hook(value, name);
+  return result === undefined || result === null ? value : jsonReady(result);
+}
+
+/**
+ * A deep copy of `value` that shares no object with it. Binary values become base64 strings; any other object
+ * becomes what `JSON.stringify` writes for it: the result of its `toJSON()` (a `Date` its ISO string), else its
+ * own enumerable properties (a `Map` or `Set` none).
+ */
 function jsonReady(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
   if (value instanceof ArrayBuffer) return base64(new Uint8Array(value));
   if (ArrayBuffer.isView(value)) return base64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
   if (Array.isArray(value)) return value.map(jsonReady);
-  if (isPlainObject(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonReady(item)]));
-  }
-  return value;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object') return false;
-  const prototype = Object.getPrototypeOf(value) as unknown;
-  return prototype === Object.prototype || prototype === null;
+  const toJSON = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJSON === 'function') return jsonReady(toJSON.call(value, ''));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonReady(item)]));
 }
 
 function base64(bytes: Uint8Array): string {
@@ -272,7 +275,10 @@ export function limitExchange(exchange: Exchange, maxPayloads: number | null): E
   ) {
     return exchange;
   }
-  const cut = (side: ExchangeSide): ExchangeSide => ({ ...side, payloads: side.payloads.slice(0, maxPayloads) });
+  const cut = (side: Required<ExchangeSide>): Required<ExchangeSide> => ({
+    ...side,
+    payloads: side.payloads.slice(0, maxPayloads),
+  });
   return new Exchange({ ...exchange, request: cut(exchange.request), response: cut(exchange.response) });
 }
 
@@ -283,33 +289,20 @@ export function checkMaxPayloads(maxPayloads: number | null): void {
   }
 }
 
-/** Byte length of `value` encoded by `codec`; 0 for a payload the codec cannot encode. */
-function payloadSize(codec: Codec, value: unknown): number {
-  try {
-    return encodedLength(codec.encodePayload(value));
-  } catch {
-    // Such a payload is never sent: its frame fails the stream.
-    return 0;
-  }
-}
-
 /** @internal What one side has sent so far. */
 export class SideRecord {
   headers: Record<string, unknown> | null = null;
   readonly payloads: unknown[] = [];
   payloadCount = 0;
+  /** Payload bytes of the side's frames, added by the peer as it writes or receives them. */
   bytes = 0;
   trailers: Record<string, unknown> | null = null;
   ended = false;
 
-  constructor(
-    private readonly codec: Codec,
-    private readonly limit: number | null,
-  ) {}
+  constructor(private readonly limit: number | null) {}
 
   payload(value: unknown): void {
     this.payloadCount += 1;
-    this.bytes += payloadSize(this.codec, value);
     if (this.limit === null || this.payloads.length < this.limit) this.payloads.push(value);
   }
 
@@ -332,13 +325,15 @@ export class ExchangeRecorder {
   private cause: 'normal' | StreamReset = 'normal';
   private resetBy: ExchangeParty = 'local';
 
+  /** `performance.now()` at which the stream left the peer's stream table; `null` while it is live. */
+  endedMs: number | null = null;
+
   constructor(
     private readonly conn: string,
-    codec: Codec,
     limit: number | null,
   ) {
-    this.local = new SideRecord(codec, limit);
-    this.remote = new SideRecord(codec, limit);
+    this.local = new SideRecord(limit);
+    this.remote = new SideRecord(limit);
   }
 
   /** Stamp the answering side's first `data` frame; later calls are ignored. */
@@ -354,7 +349,7 @@ export class ExchangeRecorder {
 
   /** The `Exchange` of the closed stream, with every recorded payload. */
   finish(stream: { readonly id: number; readonly local: boolean; readonly oneway: boolean }): Exchange {
-    const durationMs = globalThis.performance.now() - this.startMs;
+    const durationMs = (this.endedMs ?? globalThis.performance.now()) - this.startMs;
     const opener = stream.local ? this.local : this.remote;
     const answerer = stream.local ? this.remote : this.local;
     let outcome: ExchangeOutcome = 'ok';

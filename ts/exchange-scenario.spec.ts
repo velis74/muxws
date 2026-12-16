@@ -322,6 +322,27 @@ describe('a streamed exchange and maxPayloads', () => {
     });
   });
 
+  it('counts written frames only: a payload a reset drops adds no bytes', async () => {
+    pair = await startPair(async (_payload, stream) => {
+      await new Promise<void>((resolve) => {
+        stream.signal.addEventListener('abort', () => resolve());
+      });
+    });
+
+    // Both calls enqueue synchronously, so the writer sends none of the payload before the reset drops it.
+    const stream = pair.client.open('x');
+    const sent = stream.send({ text: 'y'.repeat(200_000) });
+    const cancelled = stream.cancel();
+    await Promise.allSettled([sent, cancelled]);
+
+    await until(() => forStream(pair!.clientExchanges, stream.id).length > 0, 'the client exchange');
+    const [exchange] = forStream(pair.clientExchanges, stream.id);
+    expect(exchange.outcome).toBe('reset');
+    expect(exchange.request.payloadCount).toBe(2);
+    // `"x"`, on the `open` that a reset does not drop (WSM-STM-003).
+    expect(exchange.request.bytes).toBe(3);
+  });
+
   it('gives each of several handlers its own cut, in registration order', async () => {
     pair = await startPair(streamFive, { client: false });
     const calls: string[] = [];

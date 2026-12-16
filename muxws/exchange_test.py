@@ -128,9 +128,17 @@ def test_payload_hook_redacts_a_copy_of_each_payload_before_trimming():
     assert secret == original
 
 
-def test_payload_hook_return_value_replaces_the_payload():
-    result = _exchange(_side([{"a": 1}])).as_dict(payload=lambda _value, _side: None)
-    assert result["request"]["payloads"] == [None]
+def test_payload_hook_returning_none_keeps_the_changed_copy_and_another_value_replaces_it():
+    def mask_in_place(value, _side):
+        value["pin"] = "***"
+
+    kept = _exchange(_side([{"pin": "1234", "a": 1}])).as_dict(payload=mask_in_place)
+    replaced = _exchange(_side([{"a": 1}])).as_dict(payload=lambda _value, _side: {"blob": b"\x00\x01", "n": (1, 2)})
+
+    assert kept["request"]["payloads"] == [{"pin": "***", "a": 1}]
+    # The returned value is made JSON-ready as the payload was: bytes as base64, tuples as lists.
+    assert replaced["request"]["payloads"] == [{"blob": "AAE=", "n": [1, 2]}]
+    json.dumps(replaced)
 
 
 def test_trim_keeps_payloads_within_the_limit_as_values():

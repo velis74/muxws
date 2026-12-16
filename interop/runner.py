@@ -145,6 +145,9 @@ def make_handler(peer: muxws.Peer, state: dict[str, Any]) -> Any:
         elif action == "drip":
             await drip(stream, state)
 
+        elif action == "exchange-bytes":
+            await stream.reply(await recorded_bytes(state["exchange_bytes"], int(payload["stream"])))
+
         elif action == "drip-report":
             await stream.reply({"stopped": state["drip_stopped"], "sent": state["drip_sent"]})
 
@@ -211,7 +214,7 @@ async def serve_one_connection(connection: Any) -> None:
     request = connection.request
     emit(event="accepted", target=None if request is None else request.path)
     peer = await muxws.accept(WebsocketsSocket(connection))
-    state: dict[str, Any] = {"drip_sent": 0, "drip_stopped": False, "shutdown": None}
+    state: dict[str, Any] = {"drip_sent": 0, "drip_stopped": False, "shutdown": None, "exchange_bytes": {}}
     seen_open = False
 
     def journal(direction: str, frame: Frame, _length: int) -> None:
@@ -227,6 +230,7 @@ async def serve_one_connection(connection: Any) -> None:
             emit(event="first-open", encoding=encoding_of(frame))
 
     peer.on_frame(journal)
+    peer.on_exchange(lambda exchange: record_bytes(state["exchange_bytes"], exchange), max_payloads=0)
     peer.on_stream(make_handler(peer, state))
     # A dialer disconnecting ends this connection; the read loop's `ConnectionClosed` is not an error.
     with contextlib.suppress(muxws.ConnectionClosed):
@@ -332,11 +336,44 @@ async def run_tst_004(peer: muxws.Peer, journal: Journal, pushes: list[Any], *, 
     ]
     check(bool(foreign), f"{label}: the export was answered without a single other stream interleaved")
 
+    await run_exchange_bytes(peer, label=label)
     await run_application_error(peer, label=label)
     await run_cancel_mid_flight(peer, label=label)
     await run_goaway_shutdown(peer, journal, label=label)
 
     emit(role=label, ok=True)
+
+
+def record_bytes(into: dict[int, dict[str, int]], exchange: muxws.Exchange) -> None:
+    """Keep the payload bytes of each side of a finished stream, by stream id."""
+    into[exchange.stream] = {"request": exchange.request.bytes, "response": exchange.response.bytes}
+
+
+async def recorded_bytes(recorded: dict[int, dict[str, int]], stream_id: int) -> dict[str, int] | None:
+    """The bytes recorded for `stream_id`, waiting up to two seconds for its exchange; None without one."""
+    for _ in range(200):
+        if stream_id in recorded:
+            return recorded[stream_id]
+        await asyncio.sleep(0.01)
+    return None
+
+
+async def run_exchange_bytes(peer: muxws.Peer, *, label: str) -> None:
+    """Both peers report the same payload bytes per side of a stream (WSM-OBS-012).
+
+    The numbers are written differently by the two languages' codecs (`1.0` and `1`), and the second
+    payload crosses in fragments in both directions.
+    """
+    recorded: dict[int, dict[str, int]] = {}
+    peer.on_exchange(lambda exchange: record_bytes(recorded, exchange), max_payloads=0)
+    values = [{"f": 1.0, "big": 1e21, "small": 1e-7, "neg": -0.0, "s": "é"}, "š" * 40_000]
+    for value in values:
+        stream = peer.open({"action": "echo", "value": value}, end=True)
+        await stream.result()
+        own = await recorded_bytes(recorded, stream.id)
+        remote = await peer.request({"action": "exchange-bytes", "stream": stream.id})
+        check(own is not None, f"{label}: no exchange for stream {stream.id}")
+        check(own == remote, f"{label}: stream {stream.id} has bytes {own!r} here and {remote!r} on the acceptor")
 
 
 async def run_application_error(peer: muxws.Peer, *, label: str) -> None:

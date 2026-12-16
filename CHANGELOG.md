@@ -13,17 +13,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Exchange.as_dict(trim_payload_size=None, *, payload=None)` (TypeScript `asDict({ trimPayloadSize, payload })`):
   `payload(value, side)` is called with a JSON-ready copy of each payload and its side (`"request"` or
-  `"response"`) before trimming, and its return value takes the payload's place in the record. A redaction hook
+  `"response"`) before trimming. Returning `None` (TypeScript `undefined` or `null`) keeps the copy, changed in
+  place or not; any other return value, made JSON-ready, takes the payload's place in the record. A redaction hook
   receives the whole value of a payload the record holds trimmed (WSM-OBS-010). TypeScript exports
   `ExchangeSideName`.
-- `ExchangeSide.bytes` (TypeScript `bytes`), also `bytes` in each side of the `as_dict` record: the encoded size
-  of all the side's payloads under the connection's codec, frame envelopes, headers and trailers not counted
-  (WSM-OBS-012).
+- `ExchangeSide.bytes` (TypeScript `bytes`, optional in the `ExchangeSide` interface and always set on an
+  `Exchange`'s sides), also `bytes` in each side of the `as_dict` record: the payload bytes of the side's frames
+  on the wire, written by this peer or received from the remote; frame envelopes, headers and trailers not
+  counted. Both peers report the same number (WSM-OBS-012).
 
 ### Changed
 
-- The exchange log recipe (`docs/examples/exchange_logging.py`, `exchange-logging.ts`) redacts payloads through
-  the `payload` hook.
+- An `on_exchange` handler is called once the stream has left the stream table and the frames this peer queued
+  on it have been written or dropped, instead of when it left the stream table (WSM-OBS-004).
+- The exchange log recipe (`docs/examples/exchange_logging.py`, `exchange-logging.ts`) redacts payloads in place
+  through the `payload` hook.
+
+### Fixed
+
+- TypeScript `asDict()` copies a `Date`, a class instance or another non-plain object in a payload, header or
+  trailer as `JSON.stringify` writes it, instead of holding it by reference, so the record is JSON-ready and a
+  change to it does not reach the application's object.
 
 ## [0.4.9] - 2026-12-02
 

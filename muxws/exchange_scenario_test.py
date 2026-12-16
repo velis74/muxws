@@ -302,6 +302,26 @@ async def test_bytes_of_a_fragmented_payload_are_its_encoded_size_on_both_peers(
     assert client_side.response.bytes == server_side.response.bytes == 100_011 + 11
 
 
+async def test_bytes_count_written_frames_only_and_a_payload_a_reset_drops_counts_none(make_link):
+    on_client = Recorder()
+
+    async def wait_for_close(_payload: Any, stream: Stream) -> None:
+        await stream.closed.wait()
+
+    link = await make_link(server=lambda peer: peer.on_stream(wait_for_close), client=recording(None, on_client))
+
+    # Nothing suspends between these calls, so the writer sends none of the payload before the reset drops it.
+    stream = link.client.open("x")
+    await stream.send({"text": "y" * 200_000})
+    await stream.cancel()
+    [exchange] = await on_client.wait()
+
+    assert exchange.outcome == "reset"
+    assert exchange.request.payload_count == 2
+    # `"x"`, on the `open` that a reset does not drop (WSM-STM-003).
+    assert exchange.request.bytes == 3
+
+
 async def test_two_handlers_with_different_limits_each_receive_payloads_up_to_their_own_limit(make_link):
     """One stream, two handlers: each sees the first N of its own limit; `None` sees everything."""
     small, unlimited = Recorder(), Recorder()

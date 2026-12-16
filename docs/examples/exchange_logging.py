@@ -17,11 +17,10 @@ TRIM_PAYLOAD_SIZE = 4096
 MASK = "***"
 
 
-def without_password(payload: Any, _side: str) -> Any:
-    """Mask the `password` key of a payload; `as_dict` calls it before trimming."""
+def without_password(payload: Any, _side: str) -> None:
+    """Mask the `password` key of a payload in place; `as_dict` calls it with a copy, before trimming."""
     if isinstance(payload, dict) and "password" in payload:
         payload["password"] = MASK
-    return payload
 
 
 def without_cookie(record: dict[str, Any]) -> dict[str, Any]:

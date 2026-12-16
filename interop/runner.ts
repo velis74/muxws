@@ -36,6 +36,7 @@ import {
   ConnectionGoingAway,
   ConnectionLost,
   type Codec,
+  type Exchange,
   type Frame,
   getCodec,
   Peer,
@@ -141,6 +142,27 @@ interface ConnectionState {
   dripSent: number;
   dripStopped: boolean;
   shutdown: Promise<void> | null;
+  exchangeBytes: Map<number, SideBytes>;
+}
+
+/** The payload bytes of each side of a finished stream. */
+interface SideBytes {
+  request: number;
+  response: number;
+}
+
+function recordBytes(into: Map<number, SideBytes>, exchange: Exchange): void {
+  into.set(exchange.stream, { request: exchange.request.bytes, response: exchange.response.bytes });
+}
+
+/** The bytes recorded for `streamId`, waiting up to two seconds for its exchange; `null` without one. */
+async function recordedBytes(recorded: Map<number, SideBytes>, streamId: number): Promise<SideBytes | null> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const found = recorded.get(streamId);
+    if (found !== undefined) return found;
+    await sleep(10);
+  }
+  return null;
 }
 
 /**
@@ -177,6 +199,8 @@ function makeHandler(peer: Peer, state: ConnectionState): StreamHandler {
       await stream.reply({ pushed: count });
     } else if (action === 'drip') {
       await drip(stream, state);
+    } else if (action === 'exchange-bytes') {
+      await stream.reply(await recordedBytes(state.exchangeBytes, Number(payload.stream)));
     } else if (action === 'drip-report') {
       await stream.reply({ stopped: state.dripStopped, sent: state.dripSent });
     } else if (action === 'slow') {
@@ -243,7 +267,7 @@ function serveConnection(socket: WebSocket, request: IncomingMessage): void {
     // `ws+unix://<path>:/route` URL.
     emit({ event: 'accepted', target: request.url ?? null });
     const peer = await accept(socket);
-    const state: ConnectionState = { dripSent: 0, dripStopped: false, shutdown: null };
+    const state: ConnectionState = { dripSent: 0, dripStopped: false, shutdown: null, exchangeBytes: new Map() };
     let seenOpen = false;
 
     // Report the first inbound `open` of this connection, re-encoded. The driver compares this line
@@ -255,6 +279,7 @@ function serveConnection(socket: WebSocket, request: IncomingMessage): void {
         emit({ event: 'first-open', encoding: encodingOf(frame) });
       }
     });
+    peer.onExchange((exchange) => recordBytes(state.exchangeBytes, exchange), { maxPayloads: 0 });
     peer.onStream(makeHandler(peer, state));
     // A dialer that disconnects makes `serve()` reject with `ConnectionLost`; that ends this
     // connection, not the acceptor process.
@@ -403,11 +428,34 @@ async function runTst004(peer: Peer, journal: Journal, pushes: any[], label: str
     .filter((entry) => entry.stream !== exportId);
   check(foreign.length > 0, `${label}: the export was answered without a single other stream interleaved`);
 
+  await runExchangeBytes(peer, label);
   await runApplicationError(peer, label);
   await runCancelMidFlight(peer, label);
   await runGoawayShutdown(peer, journal, label);
 
   emit({ role: label, ok: true });
+}
+
+/**
+ * Both peers report the same payload bytes per side of a stream (WSM-OBS-012). The numbers are written
+ * differently by the two languages' codecs (`1` and `1.0`), and the second payload crosses in fragments in both
+ * directions.
+ */
+async function runExchangeBytes(peer: Peer, label: string): Promise<void> {
+  const recorded = new Map<number, SideBytes>();
+  peer.onExchange((exchange) => recordBytes(recorded, exchange), { maxPayloads: 0 });
+  const values = [{ f: 1.0, big: 1e21, small: 1e-7, neg: -0, s: 'é' }, 'š'.repeat(40_000)];
+  for (const value of values) {
+    const stream = peer.open({ action: 'echo', value }, { end: true });
+    await stream;
+    const own = await recordedBytes(recorded, stream.id);
+    const remote = await peer.request({ action: 'exchange-bytes', stream: stream.id });
+    check(own !== null, `${label}: no exchange for stream ${stream.id}`);
+    check(
+      JSON.stringify(own) === JSON.stringify(remote),
+      `${label}: stream ${stream.id} has bytes ${JSON.stringify(own)} here, ${JSON.stringify(remote)} on the acceptor`,
+    );
+  }
 }
 
 /** A handler that throws becomes `reset(APPLICATION_ERROR)` carrying the serialized payload. */

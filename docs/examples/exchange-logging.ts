@@ -9,12 +9,11 @@ import type { Exchange, ExchangeDict, ExchangeSideDict, ExchangeSideName, Peer }
 /** Longest payload written, in UTF-8 bytes of its JSON text; a longer one is written trimmed, as a string. */
 export const TRIM_PAYLOAD_SIZE = 4096;
 
-/** Masks the `password` key of a payload; `asDict` calls it before trimming. */
-export function withoutPassword(payload: unknown, _side: ExchangeSideName): unknown {
+/** Masks the `password` key of a payload in place; `asDict` calls it with a copy, before trimming. */
+export function withoutPassword(payload: unknown, _side: ExchangeSideName): void {
   if (payload !== null && typeof payload === 'object' && 'password' in payload) {
     (payload as Record<string, unknown>).password = '***';
   }
-  return payload;
 }
 
 /** Masks the `cookie` header on both sides of `record`. */

@@ -129,8 +129,19 @@ describe('Exchange.asDict', () => {
     expect(secret.password).toBe('hunter2');
   });
 
-  it('puts the value the payload hook returns in place of the payload', () => {
-    expect(withPayloads({ a: 1 }).asDict({ payload: () => null }).request.payloads).toEqual([null]);
+  it('keeps the copy the payload hook changed when it returns nothing, and puts any other value in its place', () => {
+    const kept = withPayloads({ pin: '1234', a: 1 }).asDict({
+      payload: (value) => {
+        (value as Record<string, unknown>).pin = '***';
+      },
+    });
+    const replaced = withPayloads({ a: 1 }).asDict({
+      payload: () => ({ blob: new Uint8Array([0, 1]), at: new Date(Date.UTC(2026, 0, 2)) }),
+    });
+
+    expect(kept.request.payloads).toEqual([{ pin: '***', a: 1 }]);
+    // The returned value is made JSON-ready as the payload was: bytes as base64, a Date as its ISO string.
+    expect(replaced.request.payloads).toEqual([{ blob: 'AAE=', at: '2026-01-02T00:00:00.000Z' }]);
   });
 
   it('cuts a trimmed payload back to a UTF-8 character boundary', () => {
@@ -195,6 +206,34 @@ describe('Exchange.asDict', () => {
     (first.request.payloads[0] as Record<string, unknown>).password = '***';
     first.request.payloads.push('extra');
     expect(exchange.asDict().request).toMatchObject({ headers: { auth: 'secret' }, payloads: [{ password: 'p' }] });
+  });
+
+  it('hands the payload hook a copy without class instances or Dates, so redacting it changes nothing else', () => {
+    class Credentials {
+      constructor(
+        public user: string,
+        public password: string,
+      ) {}
+    }
+    const credentials = new Credentials('ana', 'hunter2');
+    const at = new Date(Date.UTC(2026, 0, 2));
+    const payload = { credentials, at };
+    const exchange = withPayloads(payload);
+
+    const result = exchange.asDict({
+      payload: (value) => {
+        const copy = value as { credentials: Record<string, unknown>; at: unknown };
+        copy.credentials.password = '***';
+        if (copy.at instanceof Date) copy.at.setUTCFullYear(1999);
+      },
+    });
+
+    expect(result.request.payloads).toEqual([
+      { credentials: { user: 'ana', password: '***' }, at: '2026-01-02T00:00:00.000Z' },
+    ]);
+    expect(credentials.password).toBe('hunter2');
+    expect(at.getUTCFullYear()).toBe(2026);
+    expect(exchange.request.payloads[0]).toBe(payload);
   });
 
   // The same inputs and expected strings are in `muxws/exchange_test.py` (WSM-OBS-011).

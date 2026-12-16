@@ -974,8 +974,8 @@ export class Exchange {
   readonly stream: number;
   readonly openedBy: ExchangeParty;
   readonly oneway: boolean;
-  readonly request: ExchangeSide;
-  readonly response: ExchangeSide;
+  readonly request: Required<ExchangeSide>;
+  readonly response: Required<ExchangeSide>;
   readonly outcome: ExchangeOutcome;
   readonly resetBy: ExchangeParty | null;
   readonly code: number | null;
@@ -1003,9 +1003,9 @@ export class Exchange {
 | `reason` | `str \| None` / `string \| null` | required | For `"reset"`: the reason text of the `reset`. `None` / `null` otherwise. |
 | `started_at` / `startedAt` | `datetime` / `Date` | required | Wall-clock time at which the stream was created; timezone-aware UTC in Python. |
 | `first_response` / `firstResponseMs` | `float \| None` / `number \| null` | required | From the creation of the stream to the answering side's first `data` frame (a `reset` does not count), in **seconds** in Python and **milliseconds** in TypeScript, on a monotonic clock. For a stream this peer opened the answering side is the remote; for a remote stream it is this peer. `None` / `null` when the answering side sent no `data` frame. |
-| `duration` / `durationMs` | `float` / `number` | required | From the creation of the stream to the call of the handlers, in **seconds** in Python and **milliseconds** in TypeScript, on a monotonic clock. |
+| `duration` / `durationMs` | `float` / `number` | required | From the creation of the stream to its removal from the peer's stream table, in **seconds** in Python and **milliseconds** in TypeScript, on a monotonic clock. |
 | `as_dict(trim_payload_size=None)` / `asDict({ trimPayloadSize })` | `int \| None` / `number \| null` | `None` / `null` | Builds the JSON-ready record described under Return. `trim_payload_size` is a size in UTF-8 bytes; `None` / `null` trims nothing. |
-| `as_dict(payload=None)` / `asDict({ payload })` | `(value, side) -> value` | `None` / `null` | Keyword-only in Python. Called for every payload in `payloads`, in order, with a JSON-ready copy of the payload and its side, `"request"` or `"response"`; the value it returns takes the payload's place in the record. It runs before trimming, so it receives the whole value, for example to redact a key. |
+| `as_dict(payload=None)` / `asDict({ payload })` | `(value, side) -> value` | `None` / `null` | Keyword-only in Python. Called for every payload in `payloads`, in order, with a JSON-ready copy of the payload and its side, `"request"` or `"response"`. It may change the copy in place and return `None` / `undefined` (TypeScript also `null`), and the record holds the changed copy; any other return value takes the payload's place, made JSON-ready as the payload is. It runs before trimming, so it receives the whole value, for example to redact a key. |
 
 ### Return
 
@@ -1021,11 +1021,14 @@ for example to redact a value, does not change the `Exchange`. The keys appear i
 | `first_response_ms`, `duration_ms` | The two durations in milliseconds, rounded to three decimals; `first_response_ms` is `null` when the answering side sent no `data` frame. |
 
 Binary values (`bytes`, `bytearray`, `memoryview` in Python; `Uint8Array` and other `ArrayBuffer` views
-in TypeScript) anywhere in headers, payloads or trailers become base64 strings.
+in TypeScript) anywhere in headers, payloads or trailers become base64 strings. In TypeScript any other
+object that is not an array or a plain object becomes what `JSON.stringify` writes for it: a `Date` its ISO
+string, an object with `toJSON()` that method's result, a class instance a plain object of its own
+enumerable properties.
 
-The `payload` hook receives the payload after this conversion. The copy is its own, so the hook may change it
-in place; the `Exchange` keeps the original. An exception from the hook propagates out of `as_dict()` /
-`asDict()`.
+The `payload` hook receives the payload after this conversion. The copy shares no object with the payload,
+so the hook may change it in place; the `Exchange` and the application's objects keep the original. An
+exception from the hook propagates out of `as_dict()` / `asDict()`.
 
 With `trim_payload_size` set, each payload (as the hook returned it) is serialised to the compact JSON text
 `JSON.stringify` writes, in both languages: numbers in JavaScript's form (`1.0` is `1`, `NaN` and infinities
@@ -1128,7 +1131,7 @@ export interface ExchangeSide {
   readonly payloadCount: number;
   readonly trailers: Record<string, unknown> | null;
   readonly ended: boolean;
-  readonly bytes: number;
+  readonly bytes?: number;
 }
 ```
 
@@ -1138,10 +1141,10 @@ export interface ExchangeSide {
 |---|---|---|---|
 | `headers` | `dict \| None` / `Record<string, unknown> \| null` | required | The side's leading headers: the `open` frame's for the opening side, the reply headers for the other. `None` / `null` when the side sent none. |
 | `payloads` | `tuple` / `readonly unknown[]` | required | The side's payloads in order: the opening payload, then every payload sent or received after reassembly and decoding, cut to the handler's `max_payloads` / `maxPayloads`. A frame without a payload (`send_headers`, `end()` without a payload) adds none. |
-| `payload_count` / `payloadCount` | `int` / `number` | required | How many payloads the side sent on the stream, including those not in `payloads`. |
+| `payload_count` / `payloadCount` | `int` / `number` | required | How many payloads the side passed to `open`, `send`, `end` or `reply`, or this peer received from it, including those not in `payloads`. A payload this peer passed and a reset or a lost connection dropped before it was written counts here and in `payloads`, but not in `bytes`. |
 | `trailers` | `dict \| None` / `Record<string, unknown> \| null` | required | The trailers the side sent with its `end`, or `None` / `null`. |
 | `ended` | `bool` / `boolean` | required | Whether the side sent `end`. |
-| `bytes` | `int` / `number` | `0` | Encoded size of all `payload_count` payloads, in bytes: each payload encoded by the connection's codec on its own, UTF-8 bytes of the JSON text under `json`, MessagePack bytes under `msgpack`. That is the payload's size in its frame, or the total of its fragments; frame envelopes, headers and trailers do not count. A received payload is measured as this peer's codec encodes the decoded value. While a handler is registered, each payload is encoded once more for this count. `Exchange`'s TypeScript constructor defaults it to `0`. |
+| `bytes` | `int` / `number` | `0` | Payload bytes of the side's frames on the wire: for this peer's side, the frames it wrote; for the remote's side, the frames it received. A fragment counts its `fragment` value; a whole payload counts its encoded form inside the frame, UTF-8 bytes of the JSON text under `json`, MessagePack bytes under `msgpack`. Frame envelopes, headers and trailers do not count. Both peers report the same number for the same side of a stream, unless a frame was lost with the connection. Optional in TypeScript's interface; an `Exchange`'s sides always have it, and its constructor takes `0` for a side without it. |
 
 ### Return
 
