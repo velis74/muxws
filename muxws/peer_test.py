@@ -1688,8 +1688,8 @@ async def test_mixed_text_and_binary_fragments_reset_only_that_stream():
 async def test_an_unencodable_frame_for_a_removed_stream_closes_the_socket(make_pair):
     """A frame that cannot be encoded and has no live stream closes the socket and reports code 1011.
 
-    The handler changes its reply payload after `reply()` checked it; the stream is already removed
-    when the writer encodes the reply.
+    The handler sends a payload the codec refuses without `end`, then ends the stream; the stream is
+    already removed when the writer encodes that payload.
     """
     pair = make_pair()
     closes: list[Any] = []
@@ -1697,9 +1697,8 @@ async def test_an_unencodable_frame_for_a_removed_stream_closes_the_socket(make_
 
     async def handler(payload: Any, stream: Stream) -> None:
         _ = payload
-        answer: dict[str, Any] = {"ok": True}
-        await stream.reply(answer)
-        answer["blob"] = object()
+        await stream.send({"blob": object()})
+        await stream.end()
 
     pair.acceptor.on_stream(handler)
     pair.start()
@@ -1737,6 +1736,121 @@ async def test_a_reply_the_codec_cannot_encode_raises_to_the_caller_and_keeps_th
         assert [frame.type for frame in pair.sent_by("acceptor") if frame.stream == stream.id] == ["data"]
         assert pair.acceptor.is_open
         assert pair.dialer.is_open
+    finally:
+        await pair.stop()
+
+
+async def test_a_refused_reply_leaves_the_reply_headers_unsent(make_pair):
+    """WSM-ERR-017, WSM-API-028: a refused reply changes no header state and runs no interceptor."""
+    pair = make_pair()
+    intercepted: list[int] = []
+    exchanges: list[Any] = []
+    seen: dict[str, Any] = {}
+    pair.acceptor.intercept_reply_headers(lambda _headers, stream: intercepted.append(stream.id))
+    pair.acceptor.on_exchange(exchanges.append)
+
+    async def handler(payload: Any, stream: Stream) -> None:
+        _ = payload
+        with pytest.raises(TypeError):
+            await stream.reply({"blob": b"\x00"}, headers={"h": 1})
+        seen["refused"] = (dict(stream.reply_headers), stream.reply_headers_arrived.is_set(), list(intercepted))
+        await stream.reply({"ok": True})
+
+    pair.acceptor.on_stream(handler)
+    pair.start()
+    try:
+        stream = pair.dialer.open({"q": 1}, end=True)
+        assert await stream == {"ok": True}
+        await pair.settle()
+
+        assert seen["refused"] == ({}, False, [])
+        assert intercepted == [stream.id]
+        assert stream.reply_headers == {}
+        assert [exchange.response.headers for exchange in exchanges] == [None]
+    finally:
+        await pair.stop()
+
+
+@pytest.mark.parametrize("call", ["trailers", "headers"])
+async def test_a_closing_frame_the_fragmenter_refuses_raises_to_the_caller(make_pair, call: str):
+    """WSM-ERR-017, WSM-FRG-020/021: headers or trailers over one frame raise `ProtocolError` from the call."""
+    pair = make_pair()
+    refused: list[BaseException] = []
+    big = {"t": "x" * 70_000}
+
+    async def handler(payload: Any, stream: Stream) -> None:
+        _ = payload
+        try:
+            if call == "trailers":
+                await stream.reply({"ok": 1}, trailers=big)
+            else:
+                await stream.end(headers=big)
+        except ProtocolError as exc:
+            refused.append(exc)
+        await stream.reply({"ok": 2}, headers={"h": 2})
+
+    pair.acceptor.on_stream(handler)
+    pair.start()
+    try:
+        stream = pair.dialer.open({"q": 1}, end=True)
+        assert await stream == {"ok": 2}
+        assert stream.reply_headers == {"h": 2}
+        assert len(refused) == 1
+        assert [frame.type for frame in pair.sent_by("acceptor") if frame.stream == stream.id] == ["data"]
+        assert pair.acceptor.is_open
+        assert pair.dialer.is_open
+    finally:
+        await pair.stop()
+
+
+async def test_a_notify_with_headers_over_one_frame_raises_and_allocates_no_id(make_pair):
+    """WSM-ERR-017, WSM-FRG-021: `notify()` with headers over one frame raises `ProtocolError`."""
+    pair = make_pair()
+    received: list[Any] = []
+
+    async def handler(payload: Any, stream: Stream) -> None:
+        _ = stream
+        received.append(payload)
+
+    pair.acceptor.on_stream(handler)
+    pair.start()
+    try:
+        with pytest.raises(ProtocolError):
+            await pair.dialer.notify({"n": 1}, headers={"t": "x" * 70_000})
+        await pair.dialer.notify({"n": 2})
+        await pair.settle()
+
+        assert received == [{"n": 2}]
+        assert [frame.stream for frame in pair.frames_of_type("dialer", "open")] == [1]
+        assert pair.dialer.is_open
+    finally:
+        await pair.stop()
+
+
+async def test_a_reply_is_sent_as_it_was_when_reply_was_called(make_pair):
+    """WSM-ERR-017: the payload, headers and trailers are encoded by the call; later changes are not sent."""
+    pair = make_pair()
+    big = "x" * 70_000
+
+    async def handler(payload: Any, stream: Stream) -> None:
+        answer: dict[str, Any] = {"n": payload["n"], "body": big if payload["big"] else ""}
+        headers = {"h": 1}
+        trailers = {"t": 1}
+        await stream.reply(answer, headers=headers, trailers=trailers)
+        answer["blob"] = object()
+        headers["h"] = object()
+        trailers["t"] = object()
+
+    pair.acceptor.on_stream(handler)
+    pair.start()
+    try:
+        for size in (False, True):
+            stream = pair.dialer.open({"n": 1, "big": size}, end=True)
+            assert await stream == {"n": 1, "body": big if size else ""}
+            await pair.settle()
+            assert stream.reply_headers == {"h": 1}
+            assert stream.trailers == {"t": 1}
+        assert pair.acceptor.is_open
     finally:
         await pair.stop()
 

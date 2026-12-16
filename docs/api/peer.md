@@ -361,7 +361,8 @@ async def notify(self, payload: Any = None, *, headers: dict[str, Any] | None = 
 
 ### Return
 
-`None`. No stream handle is returned, because the remote answers nothing on the stream.
+`None`. No stream handle is returned, because the remote answers nothing on the stream. The `open`
+is encoded by this call, so a later change to `payload` or `headers` does not change what is sent.
 
 ### Raises
 
@@ -371,8 +372,8 @@ The exceptions of `open()`, under the same conditions, and the codec's error:
 - `ConnectionGoingAway` — a `goaway` has been received or sent, or the ids are exhausted.
 - whatever an open interceptor raises, and `TypeError` for an awaitable it returned or a non-`str`
   key it left (see [`intercept_open()`](#peer-intercept-open-python)).
-- the codec's error for a payload or headers it cannot
-  encode. No stream id is allocated and nothing is sent (WSM-ERR-017).
+- the codec's error for a payload or headers it cannot encode, and `ProtocolError` for headers that do
+  not fit in one frame (WSM-FRG-021). No stream id is allocated and nothing is sent (WSM-ERR-017).
 
 ### Example
 
@@ -430,15 +431,17 @@ async notify(payload?: unknown, options?: { headers?: Record<string, unknown> })
 `Promise<void>`. No stream handle is returned: the stream is closed once the `open` is enqueued, and
 the remote sends nothing on it: no end, and no reset when its handler throws. A remote that does not
 accept the `open` (no handler, after its `goaway`, or at its concurrency limit) drops it without a
-frame and logs it.
+frame and logs it. The `open` is encoded by this call, so a later change to `payload` or `headers` does
+not change what is sent.
 
 ### Raises
 
 Rejects with the errors `open()` throws: `ConnectionLost`, `ConnectionGoingAway`, whatever an open
 interceptor throws, and `TypeError` for a thenable it returned or a symbol key it left (see
-[`interceptOpen()`](#peer-interceptopen-typescript)), and the codec's error for a payload or headers
-it cannot encode, with no stream id allocated and nothing sent (WSM-ERR-017). `notify` is an `async`
-method, so these arrive as a **rejection**, not as a synchronous throw: `peer.notify(x).catch(...)` catches them, and a
+[`interceptOpen()`](#peer-interceptopen-typescript)), the codec's error for a payload or headers it
+cannot encode, and `ProtocolError` for headers that do not fit in one frame (WSM-FRG-021), with no
+stream id allocated and nothing sent (WSM-ERR-017). `notify` is an `async` method, so these arrive as
+a **rejection**, not as a synchronous throw: `peer.notify(x).catch(...)` catches them, and a
 `try`/`catch` around an un-awaited `peer.notify(x)` does not.
 
 ### Example

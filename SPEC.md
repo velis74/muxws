@@ -809,16 +809,24 @@ not part of this tree.
   ([backlog item](https://taiga.velis.si/project/velis74-dynamic-forms/us/1460)).**
 - **WSM-ERR-017** A payload, headers or trailers the codec cannot encode MUST fail only their own
   stream, never the connection. A frame that ends this side of a stream (`end()`, `reply()`,
-  `send()` with `end`) and the `open` of `notify()` MUST be encoded before they are enqueued; the
-  codec's error MUST be raised out of that call unchanged, with nothing enqueued, no stream id
-  allocated by `notify()`, and the stream still able to send. Any other frame the codec refuses in the
+  `send()` with `end`) and the `open` of `notify()` MUST be encoded, and checked against the
+  fragmenter's limits (WSM-FRG-020/021), by the call, before anything is enqueued. The codec's error
+  MUST be raised out of that call unchanged, and headers or trailers that do not fit in one frame
+  MUST raise `ProtocolError`; in both cases nothing is enqueued, no stream id is allocated by
+  `notify()`, the reply headers interceptors do not run, this side's reply headers stay unsent, and
+  the stream can still send. The frame is sent as it was encoded by the call: a later change to its
+  payload, headers or trailers MUST NOT change what is sent. Any other frame the codec refuses in the
   writer MUST reset its stream with `INTERNAL_ERROR` and fail its pending await; an `open` of which
   nothing was sent fails its stream without a `reset` (WSM-STM-003). The `reset` of a handler that
-  raised MUST be sent without the serialised error payload when the codec refuses that payload
-  (WSM-STM-034). A frame that still fails in the writer and has no live stream (its payload was
-  changed after the call returned) closes the connection with 1011.
+  raised MUST be sent without the serialised error payload when that payload cannot be sent
+  (WSM-STM-034). A frame without `end` that fails in the writer after its stream closed (a `send()`
+  followed by `end()` on a stream the remote has ended) closes the connection with 1011.
   Test: `peer_test.py::test_a_reply_the_codec_cannot_encode_raises_to_the_caller_and_keeps_the_stream`,
+  `peer_test.py::test_a_refused_reply_leaves_the_reply_headers_unsent`,
+  `peer_test.py::test_a_closing_frame_the_fragmenter_refuses_raises_to_the_caller`,
   `peer_test.py::test_a_notify_the_codec_cannot_encode_raises_and_allocates_no_id`,
+  `peer_test.py::test_a_notify_with_headers_over_one_frame_raises_and_allocates_no_id`,
+  `peer_test.py::test_a_reply_is_sent_as_it_was_when_reply_was_called`,
   `peer_test.py::test_a_handler_error_payload_the_codec_cannot_encode_is_left_out_of_the_reset`.
 
 ### 5.7 `WSM-FRG-` — sizes and fragmentation

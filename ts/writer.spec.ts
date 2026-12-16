@@ -32,7 +32,7 @@ function big(size = 4000): Record<string, unknown> {
  * lane is removed.
  */
 interface WriterInternals {
-  rotate(): Frame | null;
+  rotate(): [Frame, string | ArrayBuffer] | null;
   queues: Map<number, StreamQueue>;
 }
 
@@ -40,11 +40,16 @@ function internals(writer: Writer): WriterInternals {
   return writer as unknown as WriterInternals;
 }
 
+/** One turn of the rotation; the frame it chose, without its encoding. */
+function rotate(writer: Writer): Frame | null {
+  return internals(writer).rotate()?.[0] ?? null;
+}
+
 /** Take frames until the writer has nothing left, recording the order they came out in. */
 function drain(writer: Writer, limit = 500): Frame[] {
   const out: Frame[] = [];
   for (let taken = 0; taken < limit; taken += 1) {
-    const frame = internals(writer).rotate();
+    const frame = rotate(writer);
     if (frame === null) break;
     out.push(frame);
     writer.advance(frame.stream ?? CONNECTION_LANE);
@@ -66,7 +71,7 @@ describe('the writer', () => {
 
     const depths: number[] = [];
     for (let turn = 0; turn < 60; turn += 1) {
-      const frame = internals(writer).rotate();
+      const frame = rotate(writer);
       if (frame === null) break;
       depths.push(writer.preparedDepthOf(1));
       writer.advance(1);
@@ -151,7 +156,7 @@ describe('the writer', () => {
     const source = readFileSync(join(process.cwd(), 'ts', 'writer.ts'), 'utf8');
     // The rule forbids a single array of frames spanning streams. The per-stream `waiting` array is
     // allowed and required for contiguity (WSM-FRG-017).
-    const marker = 'Frame[]';
+    const marker = '(Frame | EncodedFrame)[]';
     expect(source).toContain(marker);
     expect(source.split(marker).length - 1).toBe(1);
   });
@@ -160,12 +165,12 @@ describe('the writer', () => {
     const writer = makeWriter();
     writer.enqueue({ type: 'data', stream: 1, payload: big() });
     writer.enqueue({ type: 'data', stream: 3, payload: { n: 1 } });
-    internals(writer).rotate();
+    rotate(writer);
 
     writer.discardAll();
     expect(writer.depth).toBe(0);
     expect(writer.lanes).toBe(0);
-    expect(internals(writer).rotate()).toBeNull();
+    expect(rotate(writer)).toBeNull();
   });
 
   it('keeps the frames of the other streams when one stream is discarded', () => {
@@ -182,7 +187,7 @@ describe('the writer', () => {
     const writer = makeWriter();
     writer.enqueue({ type: 'data', stream: 1, payload: big() });
     writer.enqueue({ type: 'data', stream: 1, payload: { n: 2 }, end: true });
-    const first = internals(writer).rotate();
+    const first = rotate(writer);
     expect(first?.more).toBe(true);
     writer.advance(1);
 
@@ -219,7 +224,7 @@ describe('the writer', () => {
     writer.enqueue({ type: 'data', stream: 1, payload: { n: 3 } });
     writer.enqueue({ type: 'data', stream: 5, payload: { n: 5 } });
 
-    const first = internals(writer).rotate();
+    const first = rotate(writer);
     expect(first?.stream).toBe(1);
     let thrown: unknown = null;
     try {

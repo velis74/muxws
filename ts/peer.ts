@@ -18,7 +18,7 @@ import {
   StreamTimeout,
 } from './errors';
 import { checkMaxPayloads, type Exchange, type ExchangeOptions, ExchangeRecorder, limitExchange } from './exchange';
-import { encodedLength, MAX_FRAME_BYTES, splitFrame } from './fragment';
+import { type EncodedFrame, encodedLength, MAX_FRAME_BYTES, prepareFrame, splitFrame } from './fragment';
 import { ABSENT, type Absent, type Frame } from './frames';
 import { GoawayState, MAX_STREAM_ID, newNonce, PingRegistry } from './lifecycle';
 import { type CloseReason, type FrameDirection, logFrame, logger } from './observability';
@@ -778,10 +778,10 @@ export class Peer {
     const end = resolved.end === true || oneway;
 
     const streamId = this.nextId;
-    const frame: Frame = { type: 'open', stream: streamId, payload, headers, end, oneway };
-    // Nothing on a oneway stream reports a failure back, so the codec's error is thrown here, before the
-    // id is allocated (WSM-ERR-017).
-    if (oneway) this.checkEncodable(frame);
+    const open: Frame = { type: 'open', stream: streamId, payload, headers, end, oneway };
+    // Nothing on a oneway stream reports a failure back, so the error is thrown here, before the id is
+    // allocated (WSM-ERR-017).
+    const frame = oneway ? this.prepareFrame(open) : open;
     this.nextId += 2;
     this.highestLocalOpen = streamId;
     const stream = new Stream<T>(this, streamId, { headers, payload, local: true });
@@ -906,13 +906,18 @@ export class Peer {
   // ------------------------------------------------------------------ the writer
 
   /** @internal Queue `frame` for the writer. Synchronous, so `open()` does not suspend mid-allocation. */
-  enqueue(frame: Frame): void {
+  enqueue(frame: Frame | EncodedFrame): void {
     this.writer.enqueue(frame);
   }
 
-  /** @internal Throw the codec's error for a frame it cannot encode (WSM-ERR-017). */
-  checkEncodable(frame: Frame): void {
-    this.codec.encode(frame);
+  /** @internal Encode `frame` now; throw what would keep the writer from sending it (WSM-ERR-017). */
+  prepareFrame(frame: Frame): EncodedFrame {
+    return prepareFrame(frame, this.maxFrameBytes, this.codec);
+  }
+
+  /** @internal Whether a reply headers interceptor is registered (WSM-API-028). */
+  get interceptsReplyHeaders(): boolean {
+    return this.replyInterceptors.size > 0;
   }
 
   /** @internal Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`). */
@@ -923,9 +928,9 @@ export class Peer {
 
   private async runWriter(): Promise<void> {
     for (;;) {
-      let frame: Frame | null;
+      let prepared: [Frame, string | ArrayBuffer] | null;
       try {
-        frame = await this.writer.nextFrame();
+        prepared = await this.writer.nextMessage();
       } catch (error) {
         if (error instanceof LaneEncodingError) {
           // A codec error inside the writer fails only that lane's stream; the write loop and the
@@ -935,10 +940,10 @@ export class Peer {
         }
         throw error;
       }
-      if (frame === null || this.writerStopped) return;
+      if (prepared === null || this.writerStopped) return;
+      const [frame, encoded] = prepared;
 
       try {
-        const encoded = this.codec.encode(frame);
         this.reportFrame('tx', frame, encoded);
         if (this.codec.binary) {
           await this.socket.sendBytes(encoded as ArrayBuffer);
@@ -1518,22 +1523,19 @@ export class Peer {
     }
     const reason = errorMessage(error);
     if (stream.state !== StreamState.CLOSED) {
-      if (payload !== null) {
+      const reset: Frame = { type: 'reset', stream: stream.id, code: ResetCode.APPLICATION_ERROR, reason };
+      if (payload === null) {
+        this.enqueue(reset);
+      } else {
         try {
-          this.codec.encodePayload(payload);
+          this.enqueue(this.prepareFrame({ ...reset, payload }));
         } catch (encodeError) {
-          // The reset is sent without the payload the codec refuses (WSM-ERR-017).
-          logger.error(`muxws conn=${this.id} cannot encode the error payload; resetting without it`, encodeError);
+          // The reset is sent without the payload the writer could not send (WSM-ERR-017).
+          logger.error(`muxws conn=${this.id} cannot send the error payload; resetting without it`, encodeError);
           payload = null;
+          this.enqueue(reset);
         }
       }
-      this.enqueue({
-        type: 'reset',
-        stream: stream.id,
-        code: ResetCode.APPLICATION_ERROR,
-        reason,
-        payload: payload === null ? ABSENT : payload,
-      });
     }
     stream.fail(new RemoteError(reason, { streamId: stream.id, payload }));
   }

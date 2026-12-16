@@ -10,6 +10,7 @@ import random
 import time
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, TYPE_CHECKING
 
@@ -26,7 +27,7 @@ from muxws.errors import (
     StreamTimeout,
 )
 from muxws.exchange import checked_max_payloads, Exchange, ExchangeHandler, ExchangeRecorder, SideRecord
-from muxws.fragment import encoded_length, MAX_FRAME_BYTES
+from muxws.fragment import encoded_length, EncodedFrame, MAX_FRAME_BYTES, prepare_frame
 from muxws.frames import ABSENT, Frame
 from muxws.lifecycle import GoawayState, MAX_STREAM_ID, new_nonce, PingRegistry
 from muxws.observability import CloseReason, log_frame
@@ -353,11 +354,13 @@ class Peer:
             )
         stream_id = self._next_id
         end = end or oneway
-        frame = Frame("open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway)
+        frame: Frame | EncodedFrame = Frame(
+            "open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway
+        )
         if oneway:
-            # Nothing on a oneway stream reports a failure back, so the codec's error is raised here,
-            # before the id is allocated (WSM-ERR-017).
-            self._codec.encode(frame)
+            # Nothing on a oneway stream reports a failure back, so the error is raised here, before
+            # the id is allocated (WSM-ERR-017).
+            frame = self._prepare_frame(frame)
         self._next_id += 2
         self._highest_local_open = stream_id
         if self._exhausted():
@@ -454,9 +457,13 @@ class Peer:
 
     # ------------------------------------------------------------------ the writer
 
-    def _enqueue(self, frame: Frame) -> None:
+    def _enqueue(self, frame: Frame | EncodedFrame) -> None:
         """Synchronous by contract: `open()` must not suspend between allocating and enqueuing."""
         self._writer.enqueue(frame)
+
+    def _prepare_frame(self, frame: Frame) -> EncodedFrame:
+        """Encode `frame` now; raise what would keep the writer from sending it (WSM-ERR-017)."""
+        return prepare_frame(frame, self._max_frame_bytes, self._codec)
 
     def _enqueue_reset(self, stream_id: int, code: ResetCode, reason: str | None) -> None:
         """Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`)."""
@@ -466,14 +473,14 @@ class Peer:
     async def _write_loop(self) -> None:
         while True:
             try:
-                frame = await self._writer.next_frame()
+                prepared = await self._writer.next_message()
             except LaneEncodingError as failure:
                 await self._fail_lane(failure)
                 continue
-            if frame is None:
+            if prepared is None:
                 return
+            frame, encoded = prepared
             try:
-                encoded = self._codec.encode(frame)
                 self._report_frame("tx", frame, encoded)
                 if self._codec.binary:
                     await self._socket.send_bytes(encoded)  # type: ignore[arg-type]
@@ -969,22 +976,17 @@ class Peer:
             logger.exception("muxws conn=%s error_serializer raised; sending the reset without a payload", self.id)
             payload = None
         if stream.state is not StreamState.CLOSED:
-            if payload is not None:
+            reset = Frame("reset", stream=stream.id, code=int(ResetCode.APPLICATION_ERROR), reason=str(exc))
+            if payload is None:
+                self._enqueue(reset)
+            else:
                 try:
-                    self._codec.encode_payload(payload)
+                    self._enqueue(self._prepare_frame(replace(reset, payload=payload)))
                 except Exception:  # noqa: BLE001
-                    # The reset is sent without the payload the codec refuses (WSM-ERR-017).
-                    logger.exception("muxws conn=%s cannot encode the error payload; resetting without it", self.id)
+                    # The reset is sent without the payload the writer could not send (WSM-ERR-017).
+                    logger.exception("muxws conn=%s cannot send the error payload; resetting without it", self.id)
                     payload = None
-            self._enqueue(
-                Frame(
-                    "reset",
-                    stream=stream.id,
-                    code=int(ResetCode.APPLICATION_ERROR),
-                    reason=str(exc),
-                    payload=payload if payload is not None else ABSENT,
-                )
-            )
+                    self._enqueue(reset)
         stream._fail(RemoteError(str(exc), stream_id=stream.id, payload=payload), notify_remote=False)
 
     # ------------------------------------------------------------------ inbound stream frames

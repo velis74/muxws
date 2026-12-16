@@ -28,11 +28,17 @@ def _big(size: int = 4000) -> dict[str, Any]:
     return {"body": "x" * size}
 
 
+def _rotate(writer: Writer) -> Frame | None:
+    """One turn of the rotation; the frame it chose, without its encoding."""
+    prepared = writer._rotate()
+    return prepared[0] if prepared is not None else None
+
+
 async def _drain(writer: Writer, limit: int = 500) -> list[Frame]:
     """Take frames until the writer has nothing left, recording the order they came out in."""
     out: list[Frame] = []
     for _ in range(limit):
-        frame = writer._rotate()
+        frame = _rotate(writer)
         if frame is None:
             break
         out.append(frame)
@@ -46,7 +52,7 @@ async def test_at_most_one_unsent_fragment_per_stream(writer: Writer):
 
     depths: list[int] = []
     for _ in range(60):
-        frame = writer._rotate()
+        frame = _rotate(writer)
         if frame is None:
             break
         depths.append(writer.prepared_depth_of(1))
@@ -125,20 +131,20 @@ async def test_no_fifo_of_frames_exists_in_the_send_path():
     source = inspect.getsource(module)
     # The rule forbids a single deque of frames spanning streams. The per-stream `_waiting` deque is
     # allowed; contiguity (WSM-FRG-017) requires it.
-    assert "deque[Frame]" in source
-    assert source.count("deque[Frame]") == 1, "there is more than one frame queue in the send path"
+    assert "deque[Frame | EncodedFrame]" in source
+    assert source.count("deque[Frame | EncodedFrame]") == 1, "there is more than one frame queue in the send path"
 
 
 async def test_discard_all_leaves_nothing_for_a_next_socket(writer: Writer):
     """WSM-RCN-042/WSM-INV-010: connection loss calls this, and it leaves no queued frame."""
     writer.enqueue(Frame("data", stream=1, payload=_big()))
     writer.enqueue(Frame("data", stream=3, payload={"n": 1}))
-    writer._rotate()
+    _rotate(writer)
 
     writer.discard_all()
     assert len(writer) == 0
     assert writer.lanes == 0
-    assert writer._rotate() is None
+    assert _rotate(writer) is None
 
 
 async def test_discarding_one_stream_leaves_the_others_alone(writer: Writer):
@@ -154,7 +160,7 @@ async def test_discard_drops_the_remainder_of_a_started_payload(writer: Writer):
     """WSM-FRM-014: discarding a stream mid-fragmentation drops its unsent fragments and later frames."""
     writer.enqueue(Frame("data", stream=1, payload=_big()))
     writer.enqueue(Frame("data", stream=1, payload={"n": 2}, end=True))
-    first = writer._rotate()
+    first = _rotate(writer)
     assert first is not None
     assert first.more is True
     writer.advance(1)
@@ -191,7 +197,7 @@ async def test_advance_discards_a_lane_whose_next_frame_fails_to_encode(writer: 
     writer.enqueue(Frame("data", stream=1, payload={"n": 3}))
     writer.enqueue(Frame("data", stream=5, payload={"n": 5}))
 
-    first = writer._rotate()
+    first = _rotate(writer)
     assert first is not None
     assert first.stream == 1
     with pytest.raises(LaneEncodingError) as info:

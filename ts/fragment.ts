@@ -191,6 +191,92 @@ export function splitFrame(frame: Frame, cap: number = MAX_FRAME_BYTES, codec?: 
  * with an envelope reservation and re-split if its frame exceeds `cap` (WSM-FRG-011/013/014).
  */
 export function* iterFragments(frame: Frame, cap: number = MAX_FRAME_BYTES, codec?: Codec): Generator<Frame> {
+  for (const [fragment] of encodeFragments(frame, cap, codec)) yield fragment;
+}
+
+/**
+ * A frame with its encoding, made by `prepareFrame` when the call that sends it is made.
+ *
+ * `message` is the encoded frame when it fits under the cap; otherwise `payload` is the encoded payload
+ * the fragments are sliced from. The writer sends from these and does not encode the frame again.
+ */
+export class EncodedFrame {
+  constructor(
+    readonly frame: Frame,
+    readonly message: string | ArrayBuffer | null,
+    readonly payload: string | ArrayBuffer | null,
+  ) {}
+}
+
+/** The frame of a queued item. */
+export function frameOf(item: Frame | EncodedFrame): Frame {
+  return item instanceof EncodedFrame ? item.frame : item;
+}
+
+/**
+ * Copy the plain objects, arrays, `Map`s and binary values in `value`; other values are kept as they
+ * are. Headers and trailers of a fragmented frame are copied so its fragments carry them as they were.
+ */
+function copied(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(copied);
+  if (value instanceof Map) return new Map([...value].map(([key, item]) => [key, copied(item)]));
+  if (value instanceof ArrayBuffer) return value.slice(0);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+  if (value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, copied(item)]));
+  }
+  return value;
+}
+
+/**
+ * Encode `frame` now, and check that the fragmenter can send it (WSM-ERR-017).
+ *
+ * Throws the codec's error for a value it cannot encode, and `ProtocolError` for a frame over the cap
+ * that has no payload, or whose headers or trailers do not fit in one fragment (WSM-FRG-020/021). A
+ * frame over the cap keeps copies of its headers and trailers (plain objects, arrays, `Map`s, binary
+ * values), so its fragments carry them as they were at this call.
+ */
+export function prepareFrame(source: Frame, cap: number, codec: Codec): EncodedFrame {
+  const message = codec.encode(source);
+  if (encodedLength(message) <= cap) return new EncodedFrame(source, message, null);
+  if (source.payload === ABSENT || source.payload === undefined) throw headersError(source, cap);
+  const headers = copied(source.headers ?? null) as Frame['headers'];
+  const trailers = copied(source.trailers ?? null) as Frame['trailers'];
+  const frame: Frame = { ...source, headers, trailers };
+  const payload = codec.encodePayload(frame.payload);
+  const units = encodedForm(payload);
+  const total = units.bytes.length;
+  if (total <= cap) {
+    const whole = fragmentFrame(frame, sliceUnits(units, 0, total), { first: true, last: true });
+    if (encodedLength(codec.encode(whole)) <= cap) return new EncodedFrame(frame, null, payload);
+  }
+  if (total > 0) {
+    const unit = sliceUnits(units, 0, firstUnitWidth(units, 0));
+    const first = fragmentFrame(frame, unit, { first: true, last: false });
+    if (encodedLength(codec.encode(first)) > cap) throw headersError(frame, cap);
+  }
+  const closing = fragmentFrame(frame, sliceUnits(units, total, 0), { first: false, last: true });
+  if (encodedLength(codec.encode(closing)) > cap) throw closingFloorError(cap);
+  return new EncodedFrame(frame, null, payload);
+}
+
+/** WSM-FRG-021: the headers do not fit in one fragment, and headers are never fragmented. */
+function headersError(frame: Frame, cap: number): ProtocolError {
+  return new ProtocolError(
+    `frame '${frame.type}' exceeds the ${cap}-byte cap and its headers do not fit in one fragment; ` +
+      'headers are never fragmented (WSM-FRG-021)',
+  );
+}
+
+/**
+ * `iterFragments` with each frame's encoded message: what the writer puts on the socket. An
+ * `EncodedFrame` is not encoded again: its message is yielded as it is, or its encoded payload is sliced.
+ */
+export function* encodeFragments(
+  item: Frame | EncodedFrame,
+  cap: number = MAX_FRAME_BYTES,
+  codec?: Codec,
+): Generator<[Frame, string | ArrayBuffer]> {
   if (codec === undefined) {
     throw new ProtocolError('splitFrame requires a codec: fragment boundaries are defined over its output');
   }
@@ -198,19 +284,25 @@ export function* iterFragments(frame: Frame, cap: number = MAX_FRAME_BYTES, code
     throw new ProtocolError(`a frame cap of ${cap} bytes is too small to hold any frame (WSM-FRG-034)`);
   }
 
-  if (encodedLength(codec.encode(frame)) <= cap) {
-    yield frame;
-    return;
+  const frame = frameOf(item);
+  let encoded = item instanceof EncodedFrame ? item.payload : null;
+  if (encoded === null) {
+    const given = item instanceof EncodedFrame ? item.message : null;
+    const message = given ?? codec.encode(frame);
+    if (encodedLength(message) <= cap) {
+      yield [frame, message];
+      return;
+    }
+    if (frame.payload === ABSENT || frame.payload === undefined) {
+      throw new ProtocolError(
+        `frame '${frame.type}' exceeds the ${cap}-byte cap but carries no payload to fragment; ` +
+          'headers are never fragmented (WSM-FRG-021)',
+      );
+    }
+    encoded = codec.encodePayload(frame.payload);
   }
 
-  if (frame.payload === ABSENT || frame.payload === undefined) {
-    throw new ProtocolError(
-      `frame '${frame.type}' exceeds the ${cap}-byte cap but carries no payload to fragment; ` +
-        'headers are never fragmented (WSM-FRG-021)',
-    );
-  }
-
-  const units = encodedForm(codec.encodePayload(frame.payload));
+  const units = encodedForm(encoded);
   const total = units.bytes.length;
   const budget = Math.max(1, cap - reservation(cap));
 
@@ -228,8 +320,9 @@ export function* iterFragments(frame: Frame, cap: number = MAX_FRAME_BYTES, code
     // size.
     if (total - position <= cap) {
       const tail = fragmentFrame(frame, sliceUnits(units, position, total - position), { first, last: true });
-      if (encodedLength(codec.encode(tail)) <= cap) {
-        yield tail;
+      const message = codec.encode(tail);
+      if (encodedLength(message) <= cap) {
+        yield [tail, message];
         return;
       }
     }
@@ -239,15 +332,17 @@ export function* iterFragments(frame: Frame, cap: number = MAX_FRAME_BYTES, code
     // Otherwise a middle fragment, sized with the envelope reservation (WSM-FRG-013),
     let count = unitsWithinBudget(units, position, budget);
     let candidate = fragmentFrame(frame, sliceUnits(units, position, count), { first, last: false });
+    let message = codec.encode(candidate);
 
     // then verified and re-split if the encoded frame exceeds the cap (WSM-FRG-014).
-    if (encodedLength(codec.encode(candidate)) > cap) {
+    if (encodedLength(message) > cap) {
       count = largestFittingCount(frame, units, position, count, { first, cap, codec });
       if (count === 0) throw floorError(cap);
       candidate = fragmentFrame(frame, sliceUnits(units, position, count), { first, last: false });
+      message = codec.encode(candidate);
     }
 
-    yield candidate;
+    yield [candidate, message];
     emitted += 1;
     position += count;
   }

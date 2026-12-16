@@ -45,10 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and number keys keeping their type (a Python peer decodes `new Map([[1, "a"]])` as `{1: "a"}`); it was encoded as
   an empty map. A `Set`, and a `Map` key that is not a string or a number, throw `TypeError` instead of encoding as
   an empty map. Nesting through a `Map` counts towards the encoder's limit of 100 levels (WSM-CDC-030).
-- `end()`, `reply()`, `send()` with `end`, and `notify()` raise the codec's error for a payload, headers or trailers
-  the codec cannot encode, and nothing is sent; the stream can still send. The writer closed the connection with
-  1011 for such a frame and the caller got no error. The reset of a raising handler is sent without an error payload
-  the codec cannot encode, instead of closing the connection (WSM-ERR-017).
+- `end()`, `reply()`, `send()` with `end`, and `notify()` encode their frame when they are called. They raise the
+  codec's error for a payload, headers or trailers the codec cannot encode, and `ProtocolError` for headers or
+  trailers that do not fit in one frame (WSM-FRG-020/021); nothing is sent, no header state changes, no reply headers
+  interceptor runs, and the stream can still send. The writer closed the connection with 1011 for such a frame and
+  the caller got no error. A change to the payload, headers or trailers after the call no longer changes what is
+  sent. The reset of a raising handler is sent without an error payload that cannot be sent, instead of closing the
+  connection (WSM-ERR-017).
+- The writer sends a frame from the encoding made to measure it, so a frame is encoded once (a fragment once per
+  fragment), not again before it is sent.
 
 ## [0.4.9] - 2026-12-02
 

@@ -14,7 +14,7 @@
  */
 
 import type { Codec } from './codec';
-import { MAX_FRAME_BYTES, iterFragments } from './fragment';
+import { EncodedFrame, MAX_FRAME_BYTES, encodeFragments, frameOf } from './fragment';
 import type { Frame } from './frames';
 
 /**
@@ -22,6 +22,9 @@ import type { Frame } from './frames';
  * turns in the rotation like a stream lane.
  */
 export const CONNECTION_LANE = 0;
+
+/** A frame ready for the socket and its encoded message. */
+export type Prepared = [Frame, string | ArrayBuffer];
 
 /**
  * A frame on one lane could not be encoded.
@@ -97,13 +100,13 @@ class Gate {
 export class StreamQueue {
   readonly streamId: number;
 
-  private waiting: Frame[] = [];
+  private waiting: (Frame | EncodedFrame)[] = [];
 
-  /** The single fragment already sliced and not yet passed to the socket (WSM-FRG-018). */
-  private prepared: Frame | null = null;
+  /** The single fragment already sliced and encoded and not yet passed to the socket (WSM-FRG-018). */
+  private prepared: Prepared | null = null;
 
   /** The lazy remainder of the payload in flight, if this stream is mid-fragmentation. */
-  private fragments: Iterator<Frame> | null = null;
+  private fragments: Iterator<Prepared> | null = null;
 
   /** Set when the last `prepare` threw while slicing the first fragment of an `open`. */
   failedUnsentOpen = false;
@@ -126,7 +129,7 @@ export class StreamQueue {
     return this.prepared === null ? 0 : 1;
   }
 
-  put(frame: Frame): void {
+  put(frame: Frame | EncodedFrame): void {
     this.waiting.push(frame);
   }
 
@@ -151,22 +154,22 @@ export class StreamQueue {
 
     const next = this.waiting.shift();
     if (next === undefined) return;
-    this.fragments = iterFragments(next, cap, codec);
-    let started: IteratorResult<Frame>;
+    this.fragments = encodeFragments(next, cap, codec);
+    let started: IteratorResult<Prepared>;
     try {
       started = this.fragments.next();
     } catch (failure) {
-      this.failedUnsentOpen = next.type === 'open';
+      this.failedUnsentOpen = frameOf(next).type === 'open';
       throw failure;
     }
     this.prepared = started.done === true ? null : started.value;
   }
 
-  /** Return and clear the prepared fragment. The next one is sliced by the next `prepare` call. */
-  take(): Frame | null {
-    const frame = this.prepared;
+  /** Return and clear the prepared fragment and its encoding. The next one is sliced by `prepare`. */
+  take(): Prepared | null {
+    const prepared = this.prepared;
     this.prepared = null;
-    return frame;
+    return prepared;
   }
 
   discard(): void {
@@ -178,8 +181,11 @@ export class StreamQueue {
   /** Drop every unsent frame except an `open` of which no fragment has been sliced. */
   discardExceptUnsentOpen(): void {
     const unsentOpen =
-      this.prepared === null && this.fragments === null && this.waiting[0]?.type === 'open'
-        ? (this.waiting.shift() as Frame)
+      this.prepared === null &&
+      this.fragments === null &&
+      this.waiting.length > 0 &&
+      frameOf(this.waiting[0]).type === 'open'
+        ? (this.waiting.shift() as Frame | EncodedFrame)
         : null;
     this.discard();
     if (unsentOpen !== null) this.waiting.push(unsentOpen);
@@ -235,9 +241,12 @@ export class Writer {
     return this.queues.get(streamId)?.preparedDepth ?? 0;
   }
 
-  /** Synchronous, so `open()` does not suspend between allocating a stream id and enqueuing. */
-  enqueue(frame: Frame): void {
-    const lane = frame.stream ?? CONNECTION_LANE;
+  /**
+   * Synchronous, so `open()` does not suspend between allocating a stream id and enqueuing. An
+   * `EncodedFrame` is sent from its encoding, without encoding the frame again.
+   */
+  enqueue(frame: Frame | EncodedFrame): void {
+    const lane = frameOf(frame).stream ?? CONNECTION_LANE;
     let queue = this.queues.get(lane);
     if (queue === undefined) {
       queue = new StreamQueue(lane);
@@ -255,10 +264,16 @@ export class Writer {
    * Resolves `null` once `stop()` has been called, including while waiting.
    */
   async nextFrame(): Promise<Frame | null> {
+    const prepared = await this.nextMessage();
+    return prepared === null ? null : prepared[0];
+  }
+
+  /** The next frame to put on the wire and its encoded message; as `nextFrame`. */
+  async nextMessage(): Promise<Prepared | null> {
     for (;;) {
       if (this.stopped) return null;
-      const frame = this.rotate();
-      if (frame !== null) return frame;
+      const prepared = this.rotate();
+      if (prepared !== null) return prepared;
       this.wake.clear();
       if (![...this.queues.values()].some((queue) => queue.hasWork)) {
         // The caller asks for the next frame only after the previous one was passed to the socket,
@@ -287,25 +302,25 @@ export class Writer {
    *
    * @internal - the peer uses `nextFrame`.
    */
-  private rotate(): Frame | null {
+  private rotate(): Prepared | null {
     const turns = this.order.length;
     for (let turn = 0; turn < turns; turn += 1) {
       const lane = this.order.shift() as number;
       this.order.push(lane);
       const queue = this.queues.get(lane);
       if (queue !== undefined) {
-        const frame = this.turnOne(lane, queue);
-        if (frame !== null) return frame;
+        const prepared = this.turnOne(lane, queue);
+        if (prepared !== null) return prepared;
       }
     }
     return null;
   }
 
   /** Ask one lane for its next frame; a codec error discards the lane and throws `LaneEncodingError`. */
-  private turnOne(lane: number, queue: StreamQueue): Frame | null {
+  private turnOne(lane: number, queue: StreamQueue): Prepared | null {
     this.prepareLane(lane, queue);
-    const frame = queue.take();
-    if (frame !== null) return frame;
+    const prepared = queue.take();
+    if (prepared !== null) return prepared;
     if (!queue.hasWork) this.retire(lane);
     return null;
   }
