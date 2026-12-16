@@ -14,7 +14,7 @@
  * only.
  */
 
-import { decode as msgpackDecode, encode as msgpackEncode, type DecoderOptions } from '@msgpack/msgpack';
+import { decode as msgpackDecode, encode as msgpackEncode, Encoder, type DecoderOptions } from '@msgpack/msgpack';
 
 import type { Codec } from './codec';
 import { ProtocolError } from './errors';
@@ -40,9 +40,19 @@ function toBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-/** A payload `Map` with its entries prepared for encoding as a msgpack map (WSM-CDC-030). */
+/**
+ * The nesting limit of `@msgpack/msgpack`'s encoder (its default `maxDepth`). The top-level value is at
+ * depth 1; a value deeper than this throws the encoder's own error, also inside a `Map`, which the
+ * encoder does not see as one value (WSM-CDC-030).
+ */
+const MAX_DEPTH = 100;
+
+/** A payload `Map` prepared for encoding as a msgpack map: its keys, and its values after `prepare`. */
 class MapEntries {
-  constructor(readonly entries: [unknown, unknown][]) {}
+  constructor(
+    readonly keys: (string | number)[],
+    readonly values: unknown[],
+  ) {}
 }
 
 /** Containers that hold a `MapEntries` at any depth, the `MapEntries` themselves included. */
@@ -58,9 +68,11 @@ function holdsMap(value: unknown, holders: MapHolders): boolean {
  *
  * Every `ArrayBuffer` becomes a `Uint8Array` (WSM-CDC-008) and every `Map` a `MapEntries`, added to
  * `holders` with every container above it (WSM-CDC-030). A `Set` or a map key that is not a string or
- * a number throws `TypeError`. Subtrees without any of these are returned as they are, not copied.
+ * a number throws `TypeError`; a value deeper than `MAX_DEPTH` throws the encoder's `Error`. Subtrees
+ * without any of these are returned as they are, not copied.
  */
-function prepare(value: unknown, holders: MapHolders): unknown {
+function prepare(value: unknown, holders: MapHolders, depth: number): unknown {
+  if (depth > MAX_DEPTH) throw new Error(`Too deep objects in depth ${depth}`);
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) return value;
 
@@ -69,22 +81,25 @@ function prepare(value: unknown, holders: MapHolders): unknown {
   }
 
   if (value instanceof Map) {
-    const entries = [...(value as Map<unknown, unknown>)].map(([key, item]): [unknown, unknown] => {
+    const keys: (string | number)[] = [];
+    const values: unknown[] = [];
+    (value as Map<unknown, unknown>).forEach((item, key) => {
       if (typeof key !== 'string' && typeof key !== 'number') {
         throw new TypeError(
           `the msgpack codec cannot encode a Map key of type ${key === null ? 'null' : typeof key}: ` +
             'map keys must be strings or numbers (WSM-CDC-030)',
         );
       }
-      return [key, prepare(item, holders)];
+      keys.push(key);
+      values.push(prepare(item, holders, depth + 1));
     });
-    const node = new MapEntries(entries);
+    const node = new MapEntries(keys, values);
     holders.add(node);
     return node;
   }
 
   if (Array.isArray(value)) {
-    const mapped = value.map((item) => prepare(item, holders));
+    const mapped = value.map((item) => prepare(item, holders, depth + 1));
     const result = mapped.some((item, index) => item !== value[index]) ? mapped : value;
     if (mapped.some((item) => holdsMap(item, holders))) holders.add(result);
     return result;
@@ -92,7 +107,7 @@ function prepare(value: unknown, holders: MapHolders): unknown {
 
   if (value !== null && typeof value === 'object') {
     const entries = Object.entries(value as Record<string, unknown>);
-    const mapped = entries.map(([key, item]) => [key, prepare(item, holders)] as const);
+    const mapped = entries.map(([key, item]) => [key, prepare(item, holders, depth + 1)] as const);
     const result = mapped.every(([, item], index) => item === entries[index][1]) ? value : Object.fromEntries(mapped);
     if (mapped.some(([, item]) => holdsMap(item, holders))) holders.add(result);
     return result;
@@ -101,37 +116,84 @@ function prepare(value: unknown, holders: MapHolders): unknown {
   return value;
 }
 
-/** A msgpack array or map header for `size` elements. */
-function header(size: number, fix: number, size16: number, size32: number): Uint8Array {
-  if (size < 16) return Uint8Array.of(fix + size);
-  if (size < 0x10000) return Uint8Array.of(size16, size >>> 8, size & 0xff);
-  return Uint8Array.of(size32, size >>> 24, (size >>> 16) & 0xff, (size >>> 8) & 0xff, size & 0xff);
+/**
+ * The bytes of one encoded payload, written in place.
+ *
+ * Every piece is encoded by one `Encoder` into its scratch buffer (`encodeSharedRef`) and copied here
+ * at once, so no buffer is allocated per piece.
+ */
+class Output {
+  private bytes = new Uint8Array(2048);
+  private length = 0;
+
+  constructor(private readonly encoder: Encoder) {}
+
+  /** Append a msgpack array or map header for `size` elements. */
+  header(size: number, fix: number, size16: number, size32: number): void {
+    if (size < 16) {
+      this.reserve(1);
+      this.bytes[this.length++] = fix + size;
+    } else if (size < 0x10000) {
+      this.reserve(3);
+      this.bytes[this.length++] = size16;
+      this.bytes[this.length++] = size >>> 8;
+      this.bytes[this.length++] = size & 0xff;
+    } else {
+      this.reserve(5);
+      this.bytes[this.length++] = size32;
+      this.bytes[this.length++] = size >>> 24;
+      this.bytes[this.length++] = (size >>> 16) & 0xff;
+      this.bytes[this.length++] = (size >>> 8) & 0xff;
+      this.bytes[this.length++] = size & 0xff;
+    }
+  }
+
+  /** Append the encoder's encoding of `value`. */
+  value(value: unknown): void {
+    const chunk = this.encoder.encodeSharedRef(value);
+    this.reserve(chunk.byteLength);
+    this.bytes.set(chunk, this.length);
+    this.length += chunk.byteLength;
+  }
+
+  private reserve(size: number): void {
+    const needed = this.length + size;
+    if (needed <= this.bytes.byteLength) return;
+    const grown = new Uint8Array(Math.max(needed, this.bytes.byteLength * 2));
+    grown.set(this.bytes.subarray(0, this.length));
+    this.bytes = grown;
+  }
+
+  /** The bytes written, in a buffer of their own. */
+  toBuffer(): ArrayBuffer {
+    return this.bytes.buffer.slice(0, this.length);
+  }
 }
 
 /**
- * Append the encoding of a prepared value to `chunks`.
+ * Append the encoding of a prepared value to `out`.
  *
  * The encoder writes every map key as a string, so a container holding a `MapEntries` is written
  * here header by header; every other subtree goes to the encoder whole.
  */
-function packInto(value: unknown, holders: MapHolders, chunks: Uint8Array[]): void {
+function packInto(value: unknown, holders: MapHolders, out: Output): void {
   if (!holdsMap(value, holders)) {
-    chunks.push(msgpackEncode(value));
+    out.value(value);
   } else if (value instanceof MapEntries) {
-    chunks.push(header(value.entries.length, 0x80, 0xde, 0xdf));
-    value.entries.forEach(([key, item]) => {
-      chunks.push(msgpackEncode(key));
-      packInto(item, holders, chunks);
+    out.header(value.keys.length, 0x80, 0xde, 0xdf);
+    value.keys.forEach((key, index) => {
+      out.value(key);
+      packInto(value.values[index], holders, out);
     });
   } else if (Array.isArray(value)) {
-    chunks.push(header(value.length, 0x90, 0xdc, 0xdd));
-    value.forEach((item) => packInto(item, holders, chunks));
+    out.header(value.length, 0x90, 0xdc, 0xdd);
+    value.forEach((item) => packInto(item, holders, out));
   } else {
     const entries = Object.entries(value as Record<string, unknown>);
-    chunks.push(header(entries.length, 0x80, 0xde, 0xdf));
+    out.header(entries.length, 0x80, 0xde, 0xdf);
     entries.forEach(([key, item]) => {
-      chunks.push(msgpackEncode(key));
-      packInto(item, holders, chunks);
+      out.value(key);
+      packInto(item, holders, out);
     });
   }
 }
@@ -139,17 +201,12 @@ function packInto(value: unknown, holders: MapHolders, chunks: Uint8Array[]): vo
 /** Encode a payload or a frame mapping into a buffer of its own. */
 function pack(value: unknown): ArrayBuffer {
   const holders: MapHolders = new WeakSet();
-  const prepared = prepare(value, holders);
+  const prepared = prepare(value, holders, 1);
   if (!holdsMap(prepared, holders)) return toBuffer(msgpackEncode(prepared));
 
-  const chunks: Uint8Array[] = [];
-  packInto(prepared, holders, chunks);
-  const out = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
-  chunks.reduce((offset, chunk) => {
-    out.set(chunk, offset);
-    return offset + chunk.byteLength;
-  }, 0);
-  return out.buffer;
+  const out = new Output(new Encoder());
+  packInto(prepared, holders, out);
+  return out.toBuffer();
 }
 
 /**

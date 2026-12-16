@@ -248,6 +248,23 @@ describe('Map and Set under the msgpack codec', () => {
     expect(decoded.wide[19]).toEqual({ last: 19 });
   });
 
+  it('applies the encoder nesting limit through a Map, as to the same nesting without one', () => {
+    /** `levels` containers, a Map at every `mapEvery`-th level, around a number. */
+    const nested = (levels: number, mapEvery: number): unknown => {
+      let value: unknown = 0;
+      for (let level = levels; level > 0; level -= 1) {
+        value = level % mapEvery === 0 ? new Map([[1, value]]) : [value];
+      }
+      return value;
+    };
+    // The innermost number is at depth levels + 1; the encoder refuses a value deeper than 100.
+    expect(() => codec.encodePayload(nested(100, 101))).toThrow('Too deep objects in depth 101');
+    expect(() => codec.encodePayload(nested(100, 7))).toThrow('Too deep objects in depth 101');
+    expect(() => codec.encodePayload(nested(100, 1))).toThrow('Too deep objects in depth 101');
+    expect(codec.decodePayload(codec.encodePayload(nested(99, 7)))).toBeDefined();
+    expect(codec.decodePayload(codec.encodePayload(nested(99, 1)))).toBeDefined();
+  });
+
   it('refuses a Set and a Map key that is not a string or a number', () => {
     expect(() => codec.encodePayload(new Set([1]))).toThrow(TypeError);
     expect(() => codec.encodePayload({ tags: [new Set(['a'])] })).toThrow(/WSM-CDC-030/);

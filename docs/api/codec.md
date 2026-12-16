@@ -293,6 +293,16 @@ with the string key `"1"`, because JavaScript object keys are strings. In TypeSc
 a msgpack map with every entry, its keys as strings or numbers, so `new Map([[1, 'a']])` reaches Python
 as `{1: "a"}`; a key of any other type, and a `Set`, throw `TypeError` (WSM-CDC-030).
 
+::: warning Map keys between Python and TypeScript
+The TypeScript decoder accepts only string and number map keys, and refuses the key `"__proto__"`.
+Python encodes every key `msgpack` packs, so a `bool`, `None`, `bytes` or tuple key sent to a
+TypeScript peer fails to decode there and closes the connection (WSM-FRM-005). A Python application
+talking to a TypeScript peer uses only `str`, `int` and `float` keys; between two Python peers every
+key round-trips. In TypeScript, the keys `1` and `"1"` of one map decode into one property holding the
+later entry's value, and an integer key above 2^53 loses precision. A TypeScript number key that is not
+a safe integer (`2 ** 60`) is encoded as a float and reaches Python as a `float` key.
+:::
+
 ### Signature
 
 ```python
@@ -335,10 +345,19 @@ A codec instance whose `name` is `"msgpack"` and whose `binary` is `True` / `tru
 
 The constructor raises nothing. `decode` and `decode_payload` / `decodePayload` raise `ProtocolError`
 for input msgpack cannot parse, **and** for a `str` / `string`: a text WebSocket message cannot carry
-msgpack, and a text message on a binary connection is a protocol violation by the remote. `decode` also raises `ProtocolError`
-when the message decodes to something that is not a map. `encode` and `encode_payload` /
-`encodePayload` propagate whatever the underlying msgpack library raises for a value it cannot
-represent.
+msgpack, and a text message on a binary connection is a protocol violation by the remote. `decode`
+also raises `ProtocolError` when the message decodes to something that is not a map, and in TypeScript
+for a map key that is not a string or a number, or the key `"__proto__"`.
+
+`encode` and `encode_payload` / `encodePayload` raise:
+
+- Python: `msgpack`'s own errors: `TypeError` for a type it cannot pack (`set`, `datetime`, any other
+  object), `ValueError` for a circular structure, `OverflowError` for an integer outside the 64-bit
+  range.
+- TypeScript: `TypeError` for a `Set` and for a `Map` key that is not a string or a number
+  (WSM-CDC-030); `@msgpack/msgpack`'s `Error` for a function, a symbol or a `bigint`
+  (`Unrecognized object`) and for nesting deeper than 100 levels, `Map` levels included, or a circular
+  structure (`Too deep objects in depth 101`).
 
 ### Example
 

@@ -537,13 +537,6 @@ in every language.
   that pair MUST NOT ship.
 - **WSM-CDC-008** Under a binary codec, raw bytes are a first-class payload type. Under JSON they are
   not, and muxws MUST NOT base64-encode bytes on the application's behalf.
-- **WSM-CDC-030** A TypeScript `Map` or `Set` in a payload or in `headers` MUST be encoded with all
-  its entries or raise `TypeError`, never encoded as an empty map. Under msgpack, a `Map` encodes as a
-  msgpack map holding every entry, each key with its own msgpack type; a key that is not a string or
-  a number raises `TypeError`, because `@msgpack/msgpack` decodes no other key type. A decoded map is
-  a `dict` in Python (an integer key stays an integer) and a plain object in TypeScript (a number key
-  becomes a string). A `Set` raises `TypeError` under msgpack, which has no set type, as Python's
-  `msgpack` does for a `set`. Under JSON, `Map` and `Set` raise `TypeError`.
 - **WSM-CDC-010** The codec name MUST be read from deployment configuration, not from a call
   argument: Python `os.environ["MUXWS_CODEC"]` via a `muxws.conf.settings` singleton (default
   `"json"`), TypeScript `import.meta.env.VITE_MUXWS_CODEC` (default `"json"`).
@@ -602,6 +595,21 @@ in every language.
 - **WSM-CDC-029** The acceptor MUST log the same failure at refusal time, naming the offered codec,
   its own configured codec and both environment variables: the dialer's message does not contain the
   acceptor's configured codec, and the dialer cannot read the acceptor's log.
+- **WSM-CDC-030** A TypeScript `Map` or `Set` in a payload or in `headers` MUST be encoded with all
+  its entries or raise `TypeError`, never encoded as an empty map. Under msgpack, a `Map` encodes as a
+  msgpack map holding every entry, each key with its own msgpack type; a key that is not a string or
+  a number raises `TypeError`. A `Set` raises `TypeError` under msgpack, which has no set type, as
+  Python's `msgpack` does for a `set`. Under JSON, `Map` and `Set` raise `TypeError`. Nesting through
+  a `Map` counts towards the encoder's limit of 100 levels like nesting through objects and arrays,
+  and beyond it raises the encoder's own error (`Too deep objects in depth 101`).
+  The TypeScript msgpack decoder accepts only string and number map keys and refuses the key
+  `"__proto__"`; a message holding any other key fails to decode (WSM-FRM-005). Python's codec encodes
+  every key `msgpack` packs (`bool`, `None`, `bytes`, a tuple), so a Python application talking to a
+  TypeScript peer MUST NOT use other keys; between two Python peers they round-trip. A decoded map is
+  a `dict` in Python (an integer key stays an integer) and a plain object in TypeScript (a number key
+  becomes a string): the keys `1` and `"1"` of one map become one property holding the later entry's
+  value, and an integer key above 2^53 loses precision. A TypeScript number key that is not a safe
+  integer (`2 ** 60`) encodes as a float and decodes in Python as a `float`.
 
 ### 5.5 `WSM-CON-` — connection lifecycle
 
@@ -799,7 +807,6 @@ not part of this tree.
   own"*, *"keeps node:net as a real import in the build for the unix dial"*.
   **The platform-`WebSocket` entry point does not satisfy the first sentence
   ([backlog item](https://taiga.velis.si/project/velis74-dynamic-forms/us/1460)).**
-
 ### 5.7 `WSM-FRG-` — sizes and fragmentation
 
 - **WSM-FRG-001** Every size limit MUST be measured as the byte length of the **fully encoded
