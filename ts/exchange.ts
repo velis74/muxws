@@ -212,19 +212,28 @@ function hooked(hook: (value: unknown, side: ExchangeSideName) => unknown, value
   return result === undefined || result === null ? value : jsonReady(result);
 }
 
+/** Takes the place of an object that holds itself, directly or deeper, in a JSON-ready copy. */
+const CIRCULAR = '[Circular]';
+
 /**
  * A deep copy of `value` that shares no object with it. Binary values become base64 strings; any other object
  * becomes what `JSON.stringify` writes for it: the result of its `toJSON()` (a `Date` its ISO string), else its
- * own enumerable properties (a `Map` or `Set` none).
+ * own enumerable properties (a `Map` or `Set` none). An object met again inside itself becomes `CIRCULAR`.
  */
-function jsonReady(value: unknown): unknown {
+function jsonReady(value: unknown, path: Set<object> = new Set()): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (value instanceof ArrayBuffer) return base64(new Uint8Array(value));
   if (ArrayBuffer.isView(value)) return base64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-  if (Array.isArray(value)) return value.map(jsonReady);
-  const toJSON = (value as { toJSON?: unknown }).toJSON;
-  if (typeof toJSON === 'function') return jsonReady(toJSON.call(value, ''));
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonReady(item)]));
+  if (path.has(value)) return CIRCULAR;
+  path.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((item) => jsonReady(item, path));
+    const toJSON = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJSON === 'function') return jsonReady(toJSON.call(value, ''), path);
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonReady(item, path)]));
+  } finally {
+    path.delete(value);
+  }
 }
 
 function base64(bytes: Uint8Array): string {

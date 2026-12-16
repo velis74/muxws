@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
 
 import pytest
 
@@ -139,6 +140,59 @@ def test_payload_hook_returning_none_keeps_the_changed_copy_and_another_value_re
     # The returned value is made JSON-ready as the payload was: bytes as base64, tuples as lists.
     assert replaced["request"]["payloads"] == [{"blob": "AAE=", "n": [1, 2]}]
     json.dumps(replaced)
+
+
+def test_a_value_the_hook_returns_is_json_ready_as_in_typescript():
+    class Colour(Enum):
+        RED = "red"
+
+    class Point:
+        def __init__(self) -> None:
+            self.x = 1
+            self.when = date(2026, 12, 16)
+
+    def replace(_value, _side):
+        return {
+            "at": datetime(2026, 12, 16, 8, 30, tzinfo=timezone.utc),
+            "tags": {"a"},
+            "frozen": frozenset([2]),
+            "colour": Colour.RED,
+            "point": Point(),
+            "amount": Decimal("1.50"),
+        }
+
+    result = _exchange(_side([{"a": 1}])).as_dict(payload=replace)
+
+    assert result["request"]["payloads"] == [
+        {
+            "at": "2026-12-16T08:30:00+00:00",
+            "tags": ["a"],
+            "frozen": [2],
+            "colour": "red",
+            "point": {"x": 1, "when": "2026-12-16"},
+            "amount": "1.50",
+        }
+    ]
+    json.dumps(result)
+
+
+def test_a_container_that_holds_itself_is_copied_with_a_circular_marker():
+    payload: dict = {"name": "root", "children": []}
+    payload["children"].append({"parent": payload})
+    shared = {"x": 1}
+
+    def cyclic(_value, _side):
+        loop: list = [shared, shared]
+        loop.append(loop)
+        return loop
+
+    result = _exchange(_side([payload]), _side(["reply"])).as_dict(payload=lambda _value, _side: None)
+    hooked = _exchange(_side([1])).as_dict(payload=cyclic)
+
+    assert result["request"]["payloads"] == [{"name": "root", "children": [{"parent": "[Circular]"}]}]
+    # A container met twice outside itself is copied twice; only one inside itself is replaced.
+    assert hooked["request"]["payloads"] == [[{"x": 1}, {"x": 1}, "[Circular]"]]
+    json.dumps(result)
 
 
 def test_trim_keeps_payloads_within_the_limit_as_values():

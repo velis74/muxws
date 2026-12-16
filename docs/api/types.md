@@ -1024,7 +1024,10 @@ Binary values (`bytes`, `bytearray`, `memoryview` in Python; `Uint8Array` and ot
 in TypeScript) anywhere in headers, payloads or trailers become base64 strings. In TypeScript any other
 object that is not an array or a plain object becomes what `JSON.stringify` writes for it: a `Date` its ISO
 string, an object with `toJSON()` that method's result, a class instance a plain object of its own
-enumerable properties.
+enumerable properties. In Python a tuple, `set` or `frozenset` becomes a list, a `datetime`, `date` or `time`
+its `isoformat()`, an `Enum` member its value, and any other object that is not a string, number, bool or
+`None` a dict of its `__dict__`, else `str(value)`. An array, object, dict or list met again inside itself (a
+child holding its parent) becomes the string `"[Circular]"`; one met twice elsewhere is copied twice.
 
 The `payload` hook receives the payload after this conversion. The copy shares no object with the payload,
 so the hook may change it in place; the `Exchange` and the application's objects keep the original. An
@@ -1033,11 +1036,10 @@ exception from the hook propagates out of `as_dict()` / `asDict()`.
 With `trim_payload_size` set, each payload (as the hook returned it) is serialised to the compact JSON text
 `JSON.stringify` writes, in both languages: numbers in JavaScript's form (`1.0` is `1`, `NaN` and infinities
 are `null`), object keys in JavaScript's property order (integer keys ascending first), lone surrogates
-escaped, and a value JSON cannot represent (a Python `datetime`, a TypeScript `bigint`) as the string
-`str(value)` / `String(value)`. If its UTF-8 length exceeds the limit, the payload is replaced by a string:
-its first `trim_payload_size` bytes, cut back to a character boundary, followed by `…(trimmed N bytes)…`,
-where `N` is the number of bytes cut off. A payload within the limit stays a value. Headers and trailers are
-never trimmed.
+escaped, and a value JSON cannot represent (a TypeScript `bigint`) as the string `String(value)`. If its UTF-8
+length exceeds the limit, the payload is replaced by a string: its first `trim_payload_size` bytes, cut back
+to a character boundary, followed by `…(trimmed N bytes)…`, where `N` is the number of bytes cut off. A
+payload within the limit stays a value. Headers and trailers are never trimmed.
 
 ### Raises
 

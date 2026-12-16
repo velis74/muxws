@@ -1041,7 +1041,10 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
   and trailers become base64 strings. A `payload` hook is called as `payload(value, side)` for every recorded payload,
   in order, with `side` `"request"` or `"response"` and a JSON-ready copy of the payload that shares no object with the
   payload; in TypeScript an object that is neither an array, a plain object nor binary is copied as `JSON.stringify`
-  writes it (`toJSON()`, else its own enumerable properties). A return value of null (TypeScript `null` or
+  writes it (`toJSON()`, else its own enumerable properties); in Python a tuple, set or frozenset becomes a list, a
+  `datetime`, `date` or `time` its `isoformat()`, an `Enum` member its value, and any other object that is not a
+  string, number, bool or None a dict of its `__dict__`, else `str(value)`. A container met again inside itself
+  becomes the string `"[Circular]"`. A return value of null (TypeScript `null` or
   `undefined`) keeps the copy, changed in place or not; any other return value, made JSON-ready the same way, takes
   the payload's place. The kept or returned value is what trimming measures. With a `trim_payload_size`, a payload
   whose compact JSON text exceeds that many UTF-8 bytes is replaced by a string: its first `trim_payload_size` bytes

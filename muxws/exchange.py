@@ -10,8 +10,9 @@ import time
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dt_time, timezone
 from decimal import Decimal
+from enum import Enum
 from typing import Any, Literal, TYPE_CHECKING
 
 from muxws.errors import StreamReset
@@ -236,15 +237,49 @@ def _milliseconds(seconds: float | None) -> float | None:
     return None if seconds is None else round(seconds * 1000, 3)
 
 
-def _plain(value: Any) -> Any:
-    """A copy of `value` with every binary value as a base64 string and every tuple as a list."""
+#: Takes the place of a container that holds itself, directly or deeper, in a JSON-ready copy.
+_CIRCULAR = "[Circular]"
+
+
+def _plain(value: Any, path: set[int] | None = None) -> Any:
+    """A JSON-ready deep copy of `value` that shares no container with it.
+
+    Binary values become base64 strings, tuples, sets and frozensets lists, `datetime`, `date` and
+    `time` their `isoformat()`, an `Enum` member its value. Any other object becomes a dict of its
+    `__dict__`, else `str(value)`. A container met again inside itself becomes `"[Circular]"`.
+    """
+    if value is None or isinstance(value, (str, int, float)):
+        return value
     if isinstance(value, (bytes, bytearray, memoryview)):
         return base64.b64encode(bytes(value)).decode("ascii")
-    if isinstance(value, Mapping):
-        return {_plain(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
+    if isinstance(value, (datetime, date, dt_time)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _plain(value.value, path)
+    if path is None:
+        path = set()
+    if id(value) in path:
+        return _CIRCULAR
+    path.add(id(value))
+    try:
+        if isinstance(value, Mapping):
+            return {_plain_key(key): _plain(item, path) for key, item in value.items()}
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [_plain(item, path) for item in value]
+        attributes = getattr(value, "__dict__", None)
+        if isinstance(attributes, dict):
+            return {key: _plain(item, path) for key, item in attributes.items()}
+        return str(value)
+    finally:
+        path.discard(id(value))
+
+
+def _plain_key(key: Any) -> Any:
+    """A JSON-ready dict key: a string, number, bool or None as it is, any other key as `_plain` writes it, as text."""
+    if key is None or isinstance(key, (str, int, float)):
+        return key
+    plain = _plain(key)
+    return plain if isinstance(plain, str) else str(plain)
 
 
 def _hooked(hook: _PayloadHook, value: Any, name: Literal["request", "response"]) -> Any:

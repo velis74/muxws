@@ -256,6 +256,34 @@ describe('Exchange.asDict', () => {
     ]);
   });
 
+  it('replaces an object met again inside itself by a circular marker', () => {
+    class Node {
+      readonly children: Node[] = [];
+
+      constructor(
+        readonly name: string,
+        readonly parent: Node | null = null,
+      ) {
+        parent?.children.push(this);
+      }
+    }
+    const root = new Node('root');
+    new Node('leaf', root);
+    const shared = { x: 1 };
+    const loop: unknown[] = [shared, shared];
+    loop.push(loop);
+
+    const result = withPayloads(root).asDict({ payload: () => undefined });
+    const returned = withPayloads(1).asDict({ payload: () => loop });
+
+    expect(result.request.payloads).toEqual([
+      { children: [{ children: [], name: 'leaf', parent: '[Circular]' }], name: 'root', parent: null },
+    ]);
+    // An object met twice outside itself is copied twice; only one inside itself is replaced.
+    expect(returned.request.payloads).toEqual([[{ x: 1 }, { x: 1 }, '[Circular]']]);
+    expect(() => JSON.stringify(result)).not.toThrow();
+  });
+
   it('measures an integral float as an integer', () => {
     expect(withPayloads(1.0, 100.0).asDict({ trimPayloadSize: 3 }).request.payloads).toEqual([1, 100]);
   });

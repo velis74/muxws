@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An exchange whose stream closed without a reset but whose frames the connection ended before writing, such as a
   `notify()` whose `open` was still queued, has the outcome `"lost"` instead of `"ok"` (WSM-OBS-006).
+- `as_dict()` / `asDict()` copies an array, object, dict or list that holds itself (a child with a pointer to its
+  parent) with the string `"[Circular]"` in place of the repeated container, instead of recursing without end.
+- Python `as_dict()` returns a JSON-ready record also for a payload or a `payload` hook result holding a `set`,
+  `frozenset`, `datetime`, `date`, `time`, `Enum` member or another object, as TypeScript does (WSM-OBS-010).
 - TypeScript `asDict()` copies a `Date`, a class instance or another non-plain object in a payload, header or
   trailer as `JSON.stringify` writes it, instead of holding it by reference, so the record is JSON-ready and a
   change to it does not reach the application's object.
