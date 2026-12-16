@@ -195,10 +195,11 @@ export function* iterFragments(frame: Frame, cap: number = MAX_FRAME_BYTES, code
 }
 
 /**
- * A frame with its encoding, made by `prepareFrame` when the call that sends it is made.
+ * A frame encoded by the call that sends it (`prepareFrame`).
  *
  * `message` is the encoded frame when it fits under the cap; otherwise `payload` is the encoded payload
- * the fragments are sliced from. The writer sends from these and does not encode the frame again.
+ * the fragments are sliced from. `frame` carries the payload only when `prepareFrame` was asked to keep
+ * it; the writer needs the other fields only.
  */
 export class EncodedFrame {
   constructor(
@@ -231,19 +232,23 @@ function copied(value: unknown): unknown {
 /**
  * Encode `frame` now, and check that the fragmenter can send it (WSM-ERR-017).
  *
- * Throws the codec's error for a value it cannot encode, and `ProtocolError` for a frame over the cap
- * that has no payload, or whose headers or trailers do not fit in one fragment (WSM-FRG-020/021). A
- * frame over the cap keeps copies of its headers and trailers (plain objects, arrays, `Map`s, binary
- * values), so its fragments carry them as they were at this call.
+ * The payload is encoded once: a frame over the cap is sliced from the payload's bytes inside the
+ * frame's encoding. Throws the codec's error for a value it cannot encode, and `ProtocolError` for a
+ * frame over the cap that has no payload, or whose headers or trailers do not fit in one fragment
+ * (WSM-FRG-020/021). A frame over the cap keeps copies of its headers and trailers (plain objects,
+ * arrays, `Map`s, binary values), so its fragments carry them as they were at this call.
  */
-export function prepareFrame(source: Frame, cap: number, codec: Codec): EncodedFrame {
+export function prepareFrame(source: Frame, cap: number, codec: Codec, keepPayload = false): EncodedFrame {
   const message = codec.encode(source);
-  if (encodedLength(message) <= cap) return new EncodedFrame(source, message, null);
+  if (encodedLength(message) <= cap) {
+    const kept = keepPayload || source.payload === ABSENT ? source : { ...source, payload: ABSENT };
+    return new EncodedFrame(kept, message, null);
+  }
   if (source.payload === ABSENT || source.payload === undefined) throw headersError(source, cap);
+  const payload = payloadIn(message, source, codec);
   const headers = copied(source.headers ?? null) as Frame['headers'];
   const trailers = copied(source.trailers ?? null) as Frame['trailers'];
-  const frame: Frame = { ...source, headers, trailers };
-  const payload = codec.encodePayload(frame.payload);
+  const frame: Frame = { ...source, payload: ABSENT, headers, trailers };
   const units = encodedForm(payload);
   const total = units.bytes.length;
   if (total <= cap) {
@@ -258,6 +263,39 @@ export function prepareFrame(source: Frame, cap: number, codec: Codec): EncodedF
   const closing = fragmentFrame(frame, sliceUnits(units, total, 0), { first: false, last: true });
   if (encodedLength(codec.encode(closing)) > cap) throw closingFloorError(cap);
   return new EncodedFrame(frame, null, payload);
+}
+
+/** The units of an encoded message: UTF-16 code units of a string, bytes of a buffer. */
+function unitsOf(message: string | ArrayBuffer): string | Uint8Array {
+  return typeof message === 'string' ? message : new Uint8Array(message);
+}
+
+/**
+ * The encoded payload inside `message`, the encoding of `frame`.
+ *
+ * A codec writes `encodePayload`'s output in a frame's payload position (`Codec.encodePayload`). The
+ * frame is encoded with two stand-in payloads whose encodings differ in their first and last unit; the
+ * envelope around the payload is what the two encodings share at both ends. A codec whose output does
+ * not match that has its payload encoded again.
+ */
+function payloadIn(message: string | ArrayBuffer, frame: Frame, codec: Codec): string | ArrayBuffer {
+  const left = unitsOf(codec.encode({ ...frame, payload: null }));
+  const right = unitsOf(codec.encode({ ...frame, payload: 0 }));
+  const whole = unitsOf(message);
+  const limit = Math.min(left.length, right.length);
+  let head = 0;
+  while (head < limit && left[head] === right[head]) head += 1;
+  let tail = 0;
+  while (tail < limit && left[left.length - 1 - tail] === right[right.length - 1 - tail]) tail += 1;
+  const fits = head + tail < left.length && head + tail <= whole.length;
+  let matches = fits;
+  for (let index = 0; matches && index < head; index += 1) matches = whole[index] === left[index];
+  for (let index = 1; matches && index <= tail; index += 1) {
+    matches = whole[whole.length - index] === left[left.length - index];
+  }
+  if (!matches) return codec.encodePayload(frame.payload);
+  if (typeof message === 'string') return message.slice(head, message.length - tail);
+  return message.slice(head, message.byteLength - tail);
 }
 
 /** WSM-FRG-021: the headers do not fit in one fragment, and headers are never fragmented. */

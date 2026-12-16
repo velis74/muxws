@@ -1848,24 +1848,25 @@ describe('hostile frames and failing hooks', () => {
     expect(other.state).not.toBe(StreamState.CLOSED);
   });
 
-  it('closes the socket when an unencodable frame has no live stream', async () => {
-    // The handler sends a payload the codec refuses without `end`, then ends the stream; the stream is already
-    // removed when the writer encodes that payload.
+  it('throws the codec error out of a send it cannot encode and keeps the stream - WSM-ERR-017', async () => {
     const pair = makePair();
-    const closes: CloseReason[] = [];
-    pair.acceptor.onClose((reason) => closes.push(reason));
+    const refused: unknown[] = [];
     pair.acceptor.onStream(async (payload, stream) => {
-      await stream.send({ blob: new Uint8Array([0]).buffer });
+      refused.push(await rejection(stream.send({ blob: new Uint8Array([0]).buffer })));
+      await stream.send({ n: 1 });
       await stream.end();
     });
     pair.start();
 
-    pair.dialer.open({ q: 1 }, { end: true });
+    const stream = pair.dialer.open({ q: 1 }, { end: true });
+    const received: unknown[] = [];
+    for await (const item of stream) received.push(item);
     await pair.settle();
 
-    expect(pair.acceptor.isOpen).toBe(false);
-    expect(closes.map((reason) => reason.code)).toEqual([1011]);
-    expect(pair.acceptorSocket.isClosed).toBe(true);
+    expect(received).toEqual([{ n: 1 }]);
+    expect(refused.map((error) => error instanceof TypeError)).toEqual([true]);
+    expect(pair.acceptor.isOpen).toBe(true);
+    expect(pair.dialer.isOpen).toBe(true);
   });
 
   it('throws the codec error out of a reply it cannot encode and keeps the stream - WSM-ERR-017', async () => {
@@ -1896,7 +1897,7 @@ describe('hostile frames and failing hooks', () => {
     expect(pair.dialer.isOpen).toBe(true);
   });
 
-  it('changes no header state and runs no interceptor for a refused reply - WSM-ERR-017, WSM-API-028', async () => {
+  it('changes no header state for a refused reply; its interceptors have run - WSM-ERR-017, WSM-API-028', async () => {
     const pair = makePair();
     const intercepted: number[] = [];
     const exchanges: Exchange[] = [];
@@ -1916,11 +1917,29 @@ describe('hostile frames and failing hooks', () => {
     expect(await stream).toEqual({ ok: true });
     await pair.settle();
 
-    expect(refused).toEqual([true, {}, []]);
-    expect(intercepted).toEqual([stream.id]);
+    expect(refused).toEqual([true, {}, [stream.id]]);
+    expect(intercepted).toEqual([stream.id, stream.id]);
     expect(stream.replyHeaders).toEqual({});
     expect(exchanges.map((exchange) => exchange.response.headers)).toEqual([null]);
   });
+
+  for (const size of [10, 5000]) {
+    it(`sends the reply headers an interceptor changed, ${size}-byte payload - WSM-API-028`, async () => {
+      const pair = makePair({ maxFrameBytes: 1000 });
+      pair.acceptor.interceptReplyHeaders((headers) => {
+        (headers.trace as Record<string, unknown>).span = 'set';
+        (headers.list as unknown[]).push(2);
+      });
+      pair.acceptor.onStream(async (payload, stream) => {
+        await stream.reply({ body: 'x'.repeat(size) }, { headers: { trace: { span: null }, list: [1] } });
+      });
+      pair.start();
+
+      const stream = pair.dialer.open({ q: 1 }, { end: true });
+      await stream;
+      expect(stream.replyHeaders).toEqual({ trace: { span: 'set' }, list: [1, 2] });
+    });
+  }
 
   for (const call of ['trailers', 'headers']) {
     it(`throws ProtocolError for ${call} over one frame, keeps the stream - WSM-FRG-020/021`, async () => {
@@ -2059,82 +2078,18 @@ describe('hostile frames and failing hooks', () => {
     expect(left.isClosed).toBe(true);
   });
 
-  it('fails the stream of an unencodable frame and keeps the writer sending', async () => {
-    // A codec that cannot encode a frame must not stop the writer: otherwise nothing drains the queue, every later
-    // send stays in it, and the peer keeps reporting itself open, the writer-side equivalent of a failed read loop.
+  it('throws the codec error out of an open it cannot encode and allocates no id - WSM-ERR-017', async () => {
     const pair = makePair();
     pair.acceptor.onStream(replyNow);
     pair.start();
 
-    const stream = pair.dialer.open({ q: 1 });
-    await pair.settle();
-    // Bytes are not a payload type under JSON, and the codec refuses rather than base64-ing them.
-    await stream.send({ blob: new Uint8Array([0, 255]).buffer });
-    await pair.settle();
-
-    expect(pair.dialer.isOpen, 'one unencodable frame must not end the connection').toBe(true);
-    const error = await rejection(stream);
-    expect(error).toBeInstanceOf(StreamReset);
-    expect((error as StreamReset).code).toBe(ResetCode.INTERNAL_ERROR);
-
-    // The writer is still running: a later request still completes.
+    expect(() => pair.dialer.open({ blob: new Uint8Array([0, 255]).buffer })).toThrow(TypeError);
     expect(await pair.dialer.request({ q: 2 })).toEqual({ ok: true });
-  });
+    await pair.settle();
 
-  it('sends neither an open that fails to encode nor a reset for its id', async () => {
-    // The remote has not seen the id, and a `reset` above its high-water mark would end the connection
-    // (WSM-STM-003).
-    const pair = makePair();
-    pair.acceptor.onStream(replyNow);
-    pair.start();
-    const level = logger.level;
-    logger.level = 'silent';
-    try {
-      const stream = pair.dialer.open({ blob: new Uint8Array([0, 255]).buffer });
-      await pair.settle();
-
-      expect(pair.sentBy('dialer').filter((frame) => frame.stream === stream.id)).toEqual([]);
-      const error = await rejection(stream);
-      expect((error as StreamReset).code).toBe(ResetCode.INTERNAL_ERROR);
-      expect(pair.dialer.isOpen).toBe(true);
-      expect(pair.acceptor.isOpen).toBe(true);
-      expect(await pair.dialer.request({ q: 2 })).toEqual({ ok: true });
-    } finally {
-      logger.level = level;
-      await pair.stop();
-    }
-  });
-
-  it('sends nothing more on a stream after a later queued frame fails to encode', async () => {
-    const pair = makePair();
-    pair.acceptor.onStream(hold);
-    pair.start();
-    const level = logger.level;
-    logger.level = 'silent';
-    try {
-      const stream = pair.dialer.open({ q: 1 });
-      // Queued behind the `open`, so the writer slices it when it advances after sending the `open`.
-      void stream.send({ blob: new Uint8Array([0, 255]).buffer });
-      void stream.send({ n: 3 });
-      await pair.settle();
-
-      const sent = pair.sentBy('dialer').filter((frame) => frame.stream === stream.id);
-      expect(sent.map((frame) => frame.type)).toEqual(['open', 'reset']);
-      // The reset carries the codec's own error, as when the rotation fails to encode a frame.
-      let refused: unknown = null;
-      try {
-        new JsonCodec().encode({ type: 'data', stream: stream.id, payload: { blob: new Uint8Array([0, 255]).buffer } });
-      } catch (error) {
-        refused = error;
-      }
-      expect(sent[1]?.reason).toBe((refused as Error).message);
-      const error = await rejection(stream);
-      expect((error as StreamReset).code).toBe(ResetCode.INTERNAL_ERROR);
-      expect(pair.dialer.isOpen).toBe(true);
-    } finally {
-      logger.level = level;
-      await pair.stop();
-    }
+    expect(pair.framesOfType('dialer', 'open').map((frame) => frame.stream)).toEqual([1]);
+    expect(pair.dialer.isOpen).toBe(true);
+    expect(pair.acceptor.isOpen).toBe(true);
   });
 
   it('still produces the reset when the errorSerializer itself throws - WSM-STM-034', async () => {

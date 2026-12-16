@@ -1106,8 +1106,8 @@ async def send(self, payload: Any, *, end: bool = False, headers: dict[str, Any]
 ### Return
 
 `None`. The frame is enqueued for the writer; awaiting this call does not mean the bytes have reached
-the socket. With `end=True` the frame is encoded by this call, so a later change to `payload` or
-`headers` does not change what is sent; without `end` the writer encodes it when it sends it.
+the socket. The frame is encoded by this call, so a later change to `payload` or `headers` does not
+change what is sent.
 
 ### Raises
 
@@ -1123,10 +1123,10 @@ Each cause raises a different class:
   non-`str` key it left, when this is this side's first frame on a stream the remote opened (see
   [`intercept_reply_headers()`](./peer.md#peer-intercept-reply-headers-python)). Nothing is sent, and
   the next call may still carry headers.
-- with `end=True`, the codec's error for a payload or headers it cannot encode, and `ProtocolError` for
-  headers that do not fit in one frame (WSM-FRG-021): nothing is sent, no reply headers interceptor
-  runs, and the stream can still send, with headers if this was its first frame (WSM-ERR-017). Without
-  `end`, the codec's error resets the stream with `INTERNAL_ERROR` when the writer encodes the frame.
+- the codec's error for a payload or headers it cannot encode, and `ProtocolError` for headers that do
+  not fit in one frame (WSM-FRG-021): nothing is sent, and the stream can still send, with headers if
+  this was its first frame (WSM-ERR-017). The reply headers interceptors run before the frame is
+  encoded, so they have run when this is raised.
 
 ### Example
 
@@ -1186,9 +1186,8 @@ async send(payload: unknown, options: SendOptions = {}): Promise<void>;
 
 ### Return
 
-`Promise<void>` — resolving once the frame is enqueued, not once it is on the wire. With `end: true`
-the frame is encoded by this call, so a later change to `payload` or `headers` does not change what is
-sent; without `end` the writer encodes it when it sends it.
+`Promise<void>` — resolving once the frame is enqueued, not once it is on the wire. The frame is
+encoded by this call, so a later change to `payload` or `headers` does not change what is sent.
 
 ### Raises
 
@@ -1198,11 +1197,10 @@ not this side's first on the stream, and whatever a reply headers interceptor th
 for a thenable it returned or a symbol key it left) when this is this side's first frame on a stream
 the remote opened (see
 [`interceptReplyHeaders()`](./peer.md#peer-interceptreplyheaders-typescript)). Nothing is sent, and
-the next call may still carry headers. With `end: true`, a payload or headers the codec cannot encode
-reject with the codec's error, and headers that do not fit in one frame with `ProtocolError`
-(WSM-FRG-021): nothing is sent, no reply headers interceptor runs, and the stream can still send
-(WSM-ERR-017). Without `end`, the codec's error resets the stream with `INTERNAL_ERROR` when the writer
-encodes the frame.
+the next call may still carry headers. A payload or headers the codec cannot encode reject with the
+codec's error, and headers that do not fit in one frame with `ProtocolError` (WSM-FRG-021): nothing is
+sent, and the stream can still send (WSM-ERR-017). The reply headers interceptors run before the frame
+is encoded, so they have run when this rejects.
 
 ### Example
 
@@ -1273,6 +1271,9 @@ async def send_headers(self, headers: dict[str, Any]) -> None:
   non-`str` key it left, when this is this side's first frame on a stream the remote opened (see
   [`intercept_reply_headers()`](./peer.md#peer-intercept-reply-headers-python)). Nothing is sent, and
   the next call may still carry headers.
+- the codec's error for headers it cannot encode, and `ProtocolError` for headers that do not fit in
+  one frame (WSM-FRG-021), raised after the reply headers interceptors have run: nothing is sent, and
+  the stream can still send (WSM-ERR-017).
 
 ### Example
 
@@ -1333,7 +1334,7 @@ async sendHeaders(headers: Record<string, unknown>): Promise<void>;
 
 Rejects with `ProtocolError` when this side has already sent a frame on the stream, and otherwise
 with the same three as `send()`: `StreamClosed`, a `StreamReset` subclass, `ConnectionLost`, plus a
-reply headers interceptor's failure as described there.
+reply headers interceptor's failure and the codec's error as described there.
 
 ### Example
 
@@ -1451,9 +1452,9 @@ to `payload`, `headers` or `trailers` does not change what is sent.
   [`intercept_reply_headers()`](./peer.md#peer-intercept-reply-headers-python)). Nothing is sent, and
   the next call may still carry headers.
 - the codec's error for a payload, headers or trailers it cannot encode, and `ProtocolError` for headers
-  or trailers that do not fit in one frame (WSM-FRG-020/021): nothing is sent, no reply headers
-  interceptor runs, and the stream can still send, with headers if this was its first frame
-  (WSM-ERR-017).
+  or trailers that do not fit in one frame (WSM-FRG-020/021): nothing is sent, and the stream can
+  still send, with headers if this was its first frame (WSM-ERR-017). The reply headers interceptors
+  run before the frame is encoded, so they have run when this is raised.
   In the implicit end of a handler that returns without ending, the failure is the handler's: the
   stream is reset with `APPLICATION_ERROR`.
 
@@ -1526,8 +1527,9 @@ Rejects with `StreamClosed` (closed normally, or `end` already sent), a `StreamR
 `ConnectionLost` — plus `ProtocolError` when `headers` is passed for a frame that is not this side's
 first on the stream, a reply headers interceptor's failure as described under `send()`, and the
 codec's error for a payload, headers or trailers it cannot encode, and `ProtocolError` for headers or
-trailers that do not fit in one frame (WSM-FRG-020/021); after either, nothing is sent, no reply headers
-interceptor runs, and the stream can still send (WSM-ERR-017). In the implicit end of a handler that returns without ending,
+trailers that do not fit in one frame (WSM-FRG-020/021); after either, nothing is sent and the stream
+can still send (WSM-ERR-017), and the reply headers interceptors, which run before the frame is
+encoded, have run. In the implicit end of a handler that returns without ending,
 that failure is the handler's: the stream is reset with `APPLICATION_ERROR`.
 
 ### Example

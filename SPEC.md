@@ -825,22 +825,24 @@ not part of this tree.
   own"*, *"keeps node:net as a real import in the build for the unix dial"*.
   **The platform-`WebSocket` entry point does not satisfy the first sentence
   ([backlog item](https://taiga.velis.si/project/velis74-dynamic-forms/us/1460)).**
-- **WSM-ERR-017** A payload, headers or trailers the codec cannot encode MUST fail only their own
-  stream, never the connection. A frame that ends this side of a stream (`end()`, `reply()`,
-  `send()` with `end`) and the `open` of `notify()` MUST be encoded, and checked against the
-  fragmenter's limits (WSM-FRG-020/021), by the call, before anything is enqueued. The codec's error
-  MUST be raised out of that call unchanged, and headers or trailers that do not fit in one frame
-  MUST raise `ProtocolError`; in both cases nothing is enqueued, no stream id is allocated by
-  `notify()`, the reply headers interceptors do not run, this side's reply headers stay unsent, and
-  the stream can still send. The frame is sent as it was encoded by the call: a later change to its
-  payload, headers or trailers MUST NOT change what is sent. Any other frame the codec refuses in the
-  writer MUST reset its stream with `INTERNAL_ERROR` and fail its pending await; an `open` of which
-  nothing was sent fails its stream without a `reset` (WSM-STM-003). The `reset` of a handler that
-  raised MUST be sent without the serialised error payload when that payload cannot be sent
-  (WSM-STM-034). A frame without `end` that fails in the writer after its stream closed (a `send()`
-  followed by `end()` on a stream the remote has ended) closes the connection with 1011.
+- **WSM-ERR-017** A payload, headers or trailers the codec cannot encode MUST fail only the call
+  that sends them, never their stream or the connection. Every frame an application call sends, the
+  `open` of `open()`, `request()` and `notify()` and the `data` frame of `send()`, `send_headers()`,
+  `end()` and `reply()`, MUST be encoded, and checked against the fragmenter's limits
+  (WSM-FRG-020/021), by the call, before anything is enqueued. The codec's error MUST be raised out of
+  that call unchanged, and headers or trailers that do not fit in one frame MUST raise
+  `ProtocolError`; in both cases nothing is enqueued, no stream id is allocated, this side's reply
+  headers stay unsent, and the stream can still send. On this side's first frame of a stream the
+  remote opened, the reply headers interceptors run before the frame is encoded, and the frame
+  carries the headers they leave; when the encoding fails they have run and their result is not
+  kept (WSM-API-028). The frame is sent as it was encoded by the call: a later change to its payload,
+  headers or trailers MUST NOT change what is sent. The `reset` of a handler that raised MUST be sent
+  without the serialised error payload when that payload cannot be sent (WSM-STM-034).
   Test: `peer_test.py::test_a_reply_the_codec_cannot_encode_raises_to_the_caller_and_keeps_the_stream`,
+  `peer_test.py::test_a_send_the_codec_cannot_encode_raises_to_the_caller_and_keeps_the_stream`,
+  `peer_test.py::test_an_open_the_codec_cannot_encode_raises_and_allocates_no_id`,
   `peer_test.py::test_a_refused_reply_leaves_the_reply_headers_unsent`,
+  `peer_test.py::test_reply_headers_an_interceptor_changes_are_sent`,
   `peer_test.py::test_a_closing_frame_the_fragmenter_refuses_raises_to_the_caller`,
   `peer_test.py::test_a_notify_the_codec_cannot_encode_raises_and_allocates_no_id`,
   `peer_test.py::test_a_notify_with_headers_over_one_frame_raises_and_allocates_no_id`,
@@ -1053,8 +1055,10 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
 
 - **WSM-OBS-002** The peer MUST NOT log payload *contents* at any level — application data routinely
   contains secrets.
-- **WSM-OBS-003** `peer.on_frame(handler)` MUST receive `(direction, frame, byte_length)` before
-  encode and after decode.
+- **WSM-OBS-003** `peer.on_frame(handler)` MUST receive `(direction, frame, byte_length)` for an
+  outgoing frame when the writer sends it and for an incoming frame after decode. An outgoing frame
+  an application call sends is encoded by that call (WSM-ERR-017); it carries its payload when the
+  handler was registered before the call.
 - **WSM-OBS-004** `peer.on_exchange(handler, max_payloads=100)` (TypeScript
   `onExchange(handler, { maxPayloads })`) MUST call every registered handler, in registration order, exactly
   once per `Stream` object the peer creates (local `open`, `request`, `notify`, or an accepted remote `open`),

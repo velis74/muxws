@@ -264,7 +264,7 @@ class Peer:
                 logger.exception("muxws conn=%s an on_reconnect handler raised", self.id)
 
     def on_frame(self, handler: Callable[[str, Frame, int], None]) -> Callable[[str, Frame, int], None]:
-        """`(direction, frame, byte_length)`, before encode and after decode (WSM-OBS-003)."""
+        """`(direction, frame, byte_length)`, when the writer sends a frame and after decode (WSM-OBS-003)."""
         self._frame_handlers.append(handler)
         return handler
 
@@ -355,13 +355,11 @@ class Peer:
             )
         stream_id = self._next_id
         end = end or oneway
-        frame: Frame | EncodedFrame = Frame(
-            "open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway
+        # Encoded before the id is allocated, so the codec's error is raised here and the id stays
+        # free (WSM-ERR-017).
+        frame = self._prepare_frame(
+            Frame("open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway)
         )
-        if oneway:
-            # Nothing on a oneway stream reports a failure back, so the error is raised here, before
-            # the id is allocated (WSM-ERR-017).
-            frame = self._prepare_frame(frame)
         self._next_id += 2
         self._highest_local_open = stream_id
         if self._exhausted():
@@ -463,8 +461,11 @@ class Peer:
         self._writer.enqueue(frame)
 
     def _prepare_frame(self, frame: Frame) -> EncodedFrame:
-        """Encode `frame` now; raise what would keep the writer from sending it (WSM-ERR-017)."""
-        return prepare_frame(frame, self._max_frame_bytes, self._codec)
+        """Encode `frame` now; raise what would keep the writer from sending it (WSM-ERR-017).
+
+        The payload is kept only for the `on_frame` handlers registered now (WSM-OBS-003).
+        """
+        return prepare_frame(frame, self._max_frame_bytes, self._codec, keep_payload=bool(self._frame_handlers))
 
     def _enqueue_reset(self, stream_id: int, code: ResetCode, reason: str | None) -> None:
         """Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`)."""

@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The exchange log recipe (`docs/examples/exchange_logging.py`, `exchange-logging.ts`) redacts payloads in place
   through the `payload` hook.
 
+### Changed
+
+- Python `MsgpackCodec` decodes the msgpack timestamp extension, also a TypeScript `Date`, as a `datetime` in UTC
+  instead of `msgpack.Timestamp` (WSM-CDC-031). Migration: a receiver that calls `.to_datetime()` on such a value
+  uses the value itself.
+
 ### Fixed
 
 - An exchange whose stream closed without a reset but whose frames the connection ended before writing, such as a
@@ -45,19 +51,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and number keys keeping their type (a Python peer decodes `new Map([[1, "a"]])` as `{1: "a"}`); it was encoded as
   an empty map. A `Set`, and a `Map` key that is not a string or a number, throw `TypeError` instead of encoding as
   an empty map. Nesting through a `Map` counts towards the encoder's limit of 100 levels (WSM-CDC-030).
-- `end()`, `reply()`, `send()` with `end`, and `notify()` encode their frame when they are called. They raise the
-  codec's error for a payload, headers or trailers the codec cannot encode, and `ProtocolError` for headers or
-  trailers that do not fit in one frame (WSM-FRG-020/021); nothing is sent, no header state changes, no reply headers
-  interceptor runs, and the stream can still send. The writer closed the connection with 1011 for such a frame and
-  the caller got no error. A change to the payload, headers or trailers after the call no longer changes what is
-  sent. The reset of a raising handler is sent without an error payload that cannot be sent, instead of closing the
-  connection (WSM-ERR-017).
+- `open()`, `request()`, `notify()`, `send()`, `send_headers()`, `end()` and `reply()` encode their frame when they
+  are called. They raise the codec's error for a payload, headers or trailers the codec cannot encode, and
+  `ProtocolError` for headers or trailers that do not fit in one frame (WSM-FRG-020/021); nothing is sent, no stream
+  id is allocated, no header state changes, and the stream can still send. The writer reset the stream with
+  `INTERNAL_ERROR` for such a frame, or closed the connection with 1011 when the stream was already closed, and the
+  caller got no error. On the first frame of an answer the reply headers interceptors run before the frame is
+  encoded and the frame carries the headers they leave; after a codec error they have run. A change to the payload,
+  headers or trailers after the call no longer changes what is sent. The reset of a raising handler is sent without
+  an error payload that cannot be sent, instead of closing the connection (WSM-ERR-017).
 - TypeScript `MsgpackCodec` decodes the msgpack timestamp extension as a `Date`; it was decoded as an empty object.
-  Python `MsgpackCodec` encodes a timezone-aware `datetime` as the timestamp extension (it raised `TypeError`) and
-  decodes the extension as a `datetime` in UTC instead of `msgpack.Timestamp`, so a `Date` and a `datetime` cross
-  between the ports. A naive `datetime` raises `ValueError` (WSM-CDC-031).
-- The writer sends a frame from the encoding made to measure it, so a frame is encoded once (a fragment once per
-  fragment), not again before it is sent.
+  Python `MsgpackCodec` encodes a timezone-aware `datetime` as the timestamp extension (it raised `TypeError`), so a
+  `Date` and a `datetime` cross between the ports. A naive `datetime` raises `ValueError`, and an invalid TypeScript
+  `Date` throws `TypeError` instead of encoding as 1970-01-01. A timestamp outside the years 1 to 9999 resets its
+  stream with `PROTOCOL_ERROR` in Python instead of closing the connection with 1011 (WSM-CDC-031).
+- A frame's payload is encoded once, by the call that sends it: the writer sends that encoding, or slices a frame
+  over the cap from the payload's bytes inside it, instead of encoding the payload again. A queued frame keeps its
+  encoding and not the payload object, unless an `on_frame` handler was registered before the call.
 
 ## [0.4.9] - 2026-12-02
 

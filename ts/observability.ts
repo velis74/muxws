@@ -59,7 +59,7 @@ export interface CloseReason {
 
 // --------------------------------------------------------------------------- the frame line
 
-/** `'tx'` before encode, `'rx'` after decode (WSM-OBS-003). */
+/** `'tx'` when the writer sends a frame, `'rx'` after decode (WSM-OBS-003). */
 export type FrameDirection = 'tx' | 'rx';
 
 function isPresent(value: unknown): boolean {

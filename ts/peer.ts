@@ -639,7 +639,7 @@ export class Peer {
     });
   }
 
-  /** `(direction, frame, byteLength)`, before encode and after decode (WSM-OBS-003). */
+  /** `(direction, frame, byteLength)`, when the writer sends a frame and after decode (WSM-OBS-003). */
   onFrame(handler: (direction: 'tx' | 'rx', frame: Frame, byteLength: number) => void): void {
     this.frameHandlers.push(handler);
   }
@@ -778,10 +778,9 @@ export class Peer {
     const end = resolved.end === true || oneway;
 
     const streamId = this.nextId;
-    const open: Frame = { type: 'open', stream: streamId, payload, headers, end, oneway };
-    // Nothing on a oneway stream reports a failure back, so the error is thrown here, before the id is
-    // allocated (WSM-ERR-017).
-    const frame = oneway ? this.prepareFrame(open) : open;
+    // Encoded before the id is allocated, so the codec's error is thrown here and the id stays free
+    // (WSM-ERR-017).
+    const frame = this.prepareFrame({ type: 'open', stream: streamId, payload, headers, end, oneway });
     this.nextId += 2;
     this.highestLocalOpen = streamId;
     const stream = new Stream<T>(this, streamId, { headers, payload, local: true });
@@ -910,14 +909,12 @@ export class Peer {
     this.writer.enqueue(frame);
   }
 
-  /** @internal Encode `frame` now; throw what would keep the writer from sending it (WSM-ERR-017). */
+  /**
+   * @internal Encode `frame` now; throw what would keep the writer from sending it (WSM-ERR-017). The
+   * payload is kept only for the `onFrame` handlers registered now (WSM-OBS-003).
+   */
   prepareFrame(frame: Frame): EncodedFrame {
-    return prepareFrame(frame, this.maxFrameBytes, this.codec);
-  }
-
-  /** @internal Whether a reply headers interceptor is registered (WSM-API-028). */
-  get interceptsReplyHeaders(): boolean {
-    return this.replyInterceptors.size > 0;
+    return prepareFrame(frame, this.maxFrameBytes, this.codec, this.frameHandlers.length > 0);
   }
 
   /** @internal Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`). */
