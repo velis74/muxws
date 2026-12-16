@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import json
 import re
 import socket
@@ -69,6 +70,11 @@ RECONNECT = muxws.Reconnect(initial_delay=0.05, max_delay=0.5)
 def check(condition: bool, what: str) -> None:
     if not condition:
         raise SystemExit(f"interop FAILED: {what}")
+
+
+#: The Unix epoch in UTC, and the instant `run_timestamp` sends, in milliseconds since it.
+EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+TIMESTAMP_MILLIS = 1_797_422_400_123
 
 
 def register_configured_codec() -> None:
@@ -130,6 +136,13 @@ def make_handler(peer: muxws.Peer, state: dict[str, Any]) -> Any:
         elif action == "echo":
             trailers = stream.headers if payload.get("trailers") else None
             await stream.reply({"echo": payload.get("value")}, trailers=trailers)
+
+        elif action == "time":
+            # The timestamp extension decodes as an aware `datetime` and is sent back as one (WSM-CDC-031).
+            at = payload.get("at")
+            native = isinstance(at, datetime.datetime) and at.tzinfo is not None
+            millis = (at - EPOCH) // datetime.timedelta(milliseconds=1) if native else None
+            await stream.reply({"at": at, "native": native, "millis": millis})
 
         elif action == "export":
             for index in range(EXPORT_ROWS - 1):
@@ -1414,7 +1427,19 @@ async def dial(url: str) -> None:
         on_stream=collect_push,
     )
     peer.on_frame(journal.record)
+    if muxws.settings.codec == "msgpack":
+        await run_timestamp(peer, label="python-dialer")
     await run_tst_004(peer, journal, pushes, label="python-dialer")
+
+
+async def run_timestamp(peer: muxws.Peer, *, label: str) -> None:
+    """WSM-CDC-031: a `datetime` reaches the remote as its own time type and comes back as a `datetime`."""
+    sent = datetime.datetime(2026, 12, 16, 12, 0, 0, 123_000, tzinfo=datetime.timezone.utc)
+    answer = await peer.request({"action": "time", "at": sent})
+    check(answer["native"] is True, f"{label}: the remote did not decode a timestamp as its time type: {answer!r}")
+    check(answer["millis"] == TIMESTAMP_MILLIS, f"{label}: the remote decoded {answer['millis']!r} ms")
+    check(answer["at"] == sent, f"{label}: the timestamp came back as {answer['at']!r}")
+    emit(role=label, event="timestamp-round-trip")
 
 
 def main() -> None:

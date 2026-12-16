@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the caller got no error. A change to the payload, headers or trailers after the call no longer changes what is
   sent. The reset of a raising handler is sent without an error payload that cannot be sent, instead of closing the
   connection (WSM-ERR-017).
+- TypeScript `MsgpackCodec` decodes the msgpack timestamp extension as a `Date`; it was decoded as an empty object.
+  Python `MsgpackCodec` encodes a timezone-aware `datetime` as the timestamp extension (it raised `TypeError`) and
+  decodes the extension as a `datetime` in UTC instead of `msgpack.Timestamp`, so a `Date` and a `datetime` cross
+  between the ports. A naive `datetime` raises `ValueError` (WSM-CDC-031).
 - The writer sends a frame from the encoding made to measure it, so a frame is encoded once (a fragment once per
   fragment), not again before it is sent.
 

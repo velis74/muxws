@@ -185,6 +185,11 @@ function makeHandler(peer: Peer, state: ConnectionState): StreamHandler {
       }
     } else if (action === 'echo') {
       await stream.reply({ echo: payload.value }, payload.trailers === true ? { trailers: stream.headers } : {});
+    } else if (action === 'time') {
+      // The timestamp extension decodes as a `Date` and is sent back as one (WSM-CDC-031).
+      const at: unknown = payload.at;
+      const native = at instanceof Date;
+      await stream.reply({ at, native, millis: native ? at.getTime() : null });
     } else if (action === 'export') {
       for (let index = 0; index < EXPORT_ROWS - 1; index += 1) {
         await stream.send({ row: index });
@@ -1692,7 +1697,26 @@ async function dial(url: string): Promise<void> {
     },
   });
   peer.onFrame(journal.record);
+  if (settings.codec === 'msgpack') await runTimestamp(peer, 'ts-dialer');
   await runTst004(peer, journal, pushes, 'ts-dialer');
+}
+
+/** The instant `runTimestamp` sends, in milliseconds since the Unix epoch. */
+const TIMESTAMP_MILLIS = 1_797_422_400_123;
+
+/** WSM-CDC-031: a `Date` reaches the remote as its own time type and comes back as a `Date`. */
+async function runTimestamp(peer: Peer, label: string): Promise<void> {
+  const answer = await peer.request<{ at: unknown; native: boolean; millis: number | null }>({
+    action: 'time',
+    at: new Date(TIMESTAMP_MILLIS),
+  });
+  check(answer.native, `${label}: the remote did not decode a timestamp as its time type: ${renderValue(answer)}`);
+  check(answer.millis === TIMESTAMP_MILLIS, `${label}: the remote decoded ${String(answer.millis)} ms`);
+  check(
+    answer.at instanceof Date && answer.at.getTime() === TIMESTAMP_MILLIS,
+    `${label}: the timestamp came back as ${renderValue(answer.at)}`,
+  );
+  emit({ role: label, event: 'timestamp-round-trip' });
 }
 
 /**

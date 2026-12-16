@@ -211,10 +211,11 @@ function pack(value: unknown): ArrayBuffer {
 
 /**
  * Re-type every decoded `bin` (a `Uint8Array`) as an `ArrayBuffer`, this implementation's
- * representation of bytes (WSM-CDC-008).
+ * representation of bytes (WSM-CDC-008). A decoded timestamp extension stays a `Date` (WSM-CDC-031).
  */
 function asArrayBuffers(value: unknown): unknown {
   if (value instanceof Uint8Array) return toBuffer(value);
+  if (value instanceof Date) return value;
   if (Array.isArray(value)) return value.map((item) => asArrayBuffers(item));
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};

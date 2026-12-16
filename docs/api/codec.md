@@ -162,6 +162,10 @@ tree-shaken.
 `bytes` are **not** a payload type under JSON. `JsonCodec` raises `TypeError` for them and does not
 base64-encode them. Encode them in the application, or use a binary codec.
 
+JSON has no time type either. A TypeScript `Date` is encoded through its `toJSON()`, as its ISO 8601
+string (`"2026-12-16T12:00:00.123Z"`), and the remote decodes that string; a Python `datetime` raises
+`TypeError`. Under `MsgpackCodec` both cross as a point in time (WSM-CDC-031).
+
 The two ports emit the same bytes for strings, containers, booleans, null and integers up to 2⁵³.
 They differ on floats and on larger integers: Python writes `1.0`, `-0.0`, `1e+16`, `1e-07` where
 JavaScript writes `1`, `0`, `10000000000000000`, `1e-7`, and JavaScript rounds an integer beyond 2⁵³
@@ -293,6 +297,14 @@ with the string key `"1"`, because JavaScript object keys are strings. In TypeSc
 a msgpack map with every entry, its keys as strings or numbers, so `new Map([[1, 'a']])` reaches Python
 as `{1: "a"}`; a key of any other type, and a `Set`, throw `TypeError` (WSM-CDC-030).
 
+A point in time crosses as the msgpack timestamp extension (WSM-CDC-031). A TypeScript `Date` and a
+timezone-aware Python `datetime` encode as it; it decodes as a `Date` in TypeScript and as a
+`datetime` in UTC in Python, so `datetime(2026, 12, 16, 13, tzinfo=timezone(timedelta(hours=1)))`
+reaches TypeScript as `new Date('2026-12-16T12:00:00Z')` and comes back as
+`datetime(2026, 12, 16, 12, tzinfo=timezone.utc)`. A `Date` holds milliseconds, so the microseconds
+of a `datetime` below one millisecond are lost in TypeScript; between two Python peers they are kept.
+A naive `datetime` raises `ValueError`.
+
 ::: warning Map keys between Python and TypeScript
 The TypeScript decoder accepts only string and number map keys, and refuses the key `"__proto__"`.
 Python encodes every key `msgpack` packs, so a `bool`, `None`, `bytes` or tuple key sent to a
@@ -351,9 +363,9 @@ for a map key that is not a string or a number, or the key `"__proto__"`.
 
 `encode` and `encode_payload` / `encodePayload` raise:
 
-- Python: `msgpack`'s own errors: `TypeError` for a type it cannot pack (`set`, `datetime`, any other
-  object), `ValueError` for a circular structure, `OverflowError` for an integer outside the 64-bit
-  range.
+- Python: `msgpack`'s own errors: `TypeError` for a type it cannot pack (`set`, any other object),
+  `ValueError` for a `datetime` without a timezone and for a circular structure, `OverflowError` for an
+  integer outside the 64-bit range.
 - TypeScript: `TypeError` for a `Set` and for a `Map` key that is not a string or a number
   (WSM-CDC-030); `@msgpack/msgpack`'s `Error` for a function, a symbol or a `bigint`
   (`Unrecognized object`) and for nesting deeper than 100 levels, `Map` levels included, or a circular

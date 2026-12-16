@@ -610,6 +610,17 @@ in every language.
   becomes a string): the keys `1` and `"1"` of one map become one property holding the later entry's
   value, and an integer key above 2^53 loses precision. A TypeScript number key that is not a safe
   integer (`2 ** 60`) encodes as a float and decodes in Python as a `float`.
+- **WSM-CDC-031** Under msgpack, a point in time MUST cross as the msgpack timestamp extension (type
+  -1) and decode as the language's own time type: a TypeScript `Date` and a timezone-aware Python
+  `datetime` encode as the extension; the extension decodes as a `Date` in TypeScript and as a
+  `datetime` in UTC (`tzinfo` = `timezone.utc`) in Python, at any depth of a payload or headers. A
+  `Date` carries milliseconds and a `datetime` microseconds, so a `datetime` reaching TypeScript loses
+  its sub-millisecond part. A naive `datetime` names no instant and MUST raise `ValueError`. Under
+  JSON, which has no time type, a TypeScript `Date` encodes as its ISO 8601 string (`toJSON()`) and
+  decodes as that string; a Python `datetime` raises `TypeError`.
+  Test: `msgpack__test.py::test_an_aware_datetime_round_trips_as_a_utc_datetime`,
+  `msgpack__test.py::test_a_typescript_date_decodes_as_a_datetime`, `ts/msgpack.spec.ts`
+  *"decodes a Python datetime as a Date"*, and `interop/drive.sh` under msgpack (both directions).
 
 ### 5.5 `WSM-CON-` — connection lifecycle
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import datetime
 import inspect
 import json
 
@@ -143,6 +144,40 @@ def test_a_set_payload_raises_type_error(codec: MsgpackCodec):
     """WSM-CDC-030: msgpack has no set type; the TypeScript port throws for a `Set` the same way."""
     with pytest.raises(TypeError):
         codec.encode_payload({"tags": {1, 2}})
+
+
+# ---------------------------------------------------------------------- timestamps
+
+#: `{"at": new Date(Date.UTC(2026, 11, 16, 12, 0, 0, 123))}` as the TypeScript codec writes it.
+_TS_DATE_PAYLOAD = bytes.fromhex("81a26174d7ff1d5353006b227d40")
+
+
+def test_an_aware_datetime_round_trips_as_a_utc_datetime(codec: MsgpackCodec):
+    """WSM-CDC-031: the timestamp extension decodes as an aware `datetime` in UTC, microseconds kept."""
+    sent = datetime.datetime(2026, 12, 16, 13, 0, 0, 123_456, tzinfo=datetime.timezone(datetime.timedelta(hours=1)))
+    decoded = codec.decode_payload(codec.encode_payload({"at": [sent]}))
+    assert decoded == {"at": [sent]}
+    assert decoded["at"][0].tzinfo == datetime.timezone.utc
+    assert decoded["at"][0].microsecond == 123_456
+
+
+def test_a_typescript_date_decodes_as_a_datetime(codec: MsgpackCodec):
+    """WSM-CDC-031: a `Date` from the TypeScript port is a `datetime`, not a `msgpack.Timestamp`."""
+    assert codec.decode_payload(_TS_DATE_PAYLOAD) == {
+        "at": datetime.datetime(2026, 12, 16, 12, 0, 0, 123_000, tzinfo=datetime.timezone.utc)
+    }
+
+
+def test_a_naive_datetime_raises_value_error(codec: MsgpackCodec):
+    """WSM-CDC-031: a `datetime` without a timezone names no instant and is refused."""
+    with pytest.raises(ValueError, match="tzinfo=None"):
+        codec.encode_payload({"at": datetime.datetime(2026, 12, 16, 12, 0)})
+
+
+def test_the_json_codec_refuses_a_datetime():
+    """WSM-CDC-031: JSON has no time type; a `datetime` raises `TypeError` under `JsonCodec`."""
+    with pytest.raises(TypeError):
+        JsonCodec().encode_payload({"at": datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc)})
 
 
 def test_a_payload_containing_an_array_round_trips_as_a_list(codec: MsgpackCodec):

@@ -21,12 +21,14 @@ from muxws.frames import Frame, from_mapping, to_mapping
 #: `use_bin_type=True` keeps `bytes` and `str` distinct on the wire; bytes are a payload type under
 #: a binary codec (WSM-CDC-008). It is the msgpack 1.x default and is stated explicitly: with the
 #: two types merged, round-trips within one language still succeed but the other port decodes
-#: bytes as strings.
-_PACK_KWARGS: Final[dict[str, Any]] = {"use_bin_type": True}
+#: bytes as strings. `datetime=True` packs a timezone-aware `datetime` as the timestamp extension,
+#: which TypeScript decodes as a `Date` (WSM-CDC-031).
+_PACK_KWARGS: Final[dict[str, Any]] = {"use_bin_type": True, "datetime": True}
 
 #: `str` decodes as `str` (envelope keys must be `str`), integer map keys are accepted as in
 #: `@msgpack/msgpack`, and arrays decode as lists so that a round-trip is equal (WSM-CDC-006).
-_UNPACK_KWARGS: Final[dict[str, Any]] = {"raw": False, "strict_map_key": False, "use_list": True}
+#: `timestamp=3` decodes the timestamp extension as a `datetime` in UTC (WSM-CDC-031).
+_UNPACK_KWARGS: Final[dict[str, Any]] = {"raw": False, "strict_map_key": False, "use_list": True, "timestamp": 3}
 
 
 def _unpack(data: str | bytes, what: str) -> Any:

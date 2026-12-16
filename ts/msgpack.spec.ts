@@ -274,6 +274,35 @@ describe('Map and Set under the msgpack codec', () => {
   });
 });
 
+describe('Date under the codecs', () => {
+  /** `{"at": datetime(2026, 12, 16, 12, 0, 0, 123000, tzinfo=timezone.utc)}` as the Python codec writes it. */
+  const PYTHON_DATETIME_PAYLOAD = new Uint8Array([
+    0x81, 0xa2, 0x61, 0x74, 0xd7, 0xff, 0x1d, 0x53, 0x53, 0x00, 0x6b, 0x22, 0x7d, 0x40,
+  ]).buffer;
+  const at = new Date(Date.UTC(2026, 11, 16, 12, 0, 0, 123));
+
+  it('round-trips a Date as a Date, nested in objects, arrays and Maps - WSM-CDC-031', () => {
+    const decoded = codec.decodePayload(codec.encodePayload({ at, list: [at], map: new Map([[1, at]]) })) as {
+      at: unknown;
+      list: unknown[];
+      map: Record<string, unknown>;
+    };
+    expect(decoded.at).toBeInstanceOf(Date);
+    expect((decoded.at as Date).getTime()).toBe(at.getTime());
+    expect(decoded.list[0]).toEqual(at);
+    expect(decoded.map['1']).toEqual(at);
+  });
+
+  it('decodes a Python datetime as a Date - WSM-CDC-031', () => {
+    expect(codec.decodePayload(PYTHON_DATETIME_PAYLOAD)).toEqual({ at });
+  });
+
+  it('sends a Date as its ISO string under the json codec - WSM-CDC-031', () => {
+    const json = new JsonCodec();
+    expect(json.decodePayload(json.encodePayload({ at }))).toEqual({ at: '2026-12-16T12:00:00.123Z' });
+  });
+});
+
 // --------------------------------------------------------------------------- decode failures
 
 describe('what the msgpack codec refuses', () => {
