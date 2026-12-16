@@ -200,6 +200,63 @@ describe('bytes under a binary codec', () => {
   });
 });
 
+// --------------------------------------------------------------------------- Map and Set
+
+describe('Map and Set under the msgpack codec', () => {
+  it('encodes a Map with every entry, keys keeping their type - WSM-CDC-030', () => {
+    const encoded = codec.encodePayload(
+      new Map<unknown, unknown>([
+        ['a', 1],
+        [2, 'x'],
+      ]),
+    );
+    // fixmap of 2: fixstr "a" -> 1, then positive fixint 2 (not the string "2") -> fixstr "x".
+    expect(bytesOf(encoded)).toEqual([0x82, 0xa1, 0x61, 0x01, 0x02, 0xa1, 0x78]);
+    expect(codec.decodePayload(encoded)).toEqual({ a: 1, '2': 'x' });
+  });
+
+  it('round-trips a Map nested in a payload, in headers and holding bytes', () => {
+    const inner = new Map<unknown, unknown>([
+      ['blob', new Uint8Array([5, 6]).buffer],
+      ['n', null],
+    ]);
+    const frame: Frame = {
+      type: 'open',
+      stream: 1,
+      headers: { meta: new Map([['k', 'v']]) },
+      payload: { rows: [1, inner], plain: { x: [true] } },
+    };
+    const decoded = codec.decode(codec.encode(frame));
+    expect(decoded.headers).toEqual({ meta: { k: 'v' } });
+    const payload = decoded.payload as { rows: [number, { blob: ArrayBuffer; n: null }]; plain: unknown };
+    expect(payload.rows[0]).toBe(1);
+    expect(bytesOf(payload.rows[1].blob)).toEqual([5, 6]);
+    expect(payload.rows[1].n).toBeNull();
+    expect(payload.plain).toEqual({ x: [true] });
+  });
+
+  it('keeps every entry of a Map and an array past the short header sizes', () => {
+    const big = new Map([...new Array(70000)].map((_, index) => [index, index % 3] as [number, number]));
+    const wide = [...new Array(20)].map((_, index) => (index === 19 ? new Map([['last', index]]) : index));
+    const decoded = codec.decodePayload(codec.encodePayload({ big, wide })) as {
+      big: Record<string, number>;
+      wide: unknown[];
+    };
+    expect(Object.keys(decoded.big)).toHaveLength(70000);
+    expect(decoded.big['69999']).toBe(69999 % 3);
+    expect(decoded.wide).toHaveLength(20);
+    expect(decoded.wide[19]).toEqual({ last: 19 });
+  });
+
+  it('refuses a Set and a Map key that is not a string or a number', () => {
+    expect(() => codec.encodePayload(new Set([1]))).toThrow(TypeError);
+    expect(() => codec.encodePayload({ tags: [new Set(['a'])] })).toThrow(/WSM-CDC-030/);
+    expect(() => codec.encodePayload(new Map([[true, 1]]))).toThrow(/Map key of type boolean/);
+    expect(() => codec.encodePayload(new Map([[null, 1]]))).toThrow(/Map key of type null/);
+    expect(() => codec.encode({ type: 'data', stream: 1, payload: new Map([[{}, 1]]) })).toThrow(TypeError);
+  });
+});
+
 // --------------------------------------------------------------------------- decode failures
 
 describe('what the msgpack codec refuses', () => {

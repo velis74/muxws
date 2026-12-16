@@ -1,5 +1,5 @@
 /**
- * Subpath export `muxws/msgpack`: the msgpack binary codec (WSM-CDC-006/007/008).
+ * Subpath export `muxws/msgpack`: the msgpack binary codec (WSM-CDC-006/007/008/030).
  *
  * `@msgpack/msgpack` is an optional peer dependency, reachable only through this subpath
  * (WSM-PKG-003). The browser entry point does not import this file, so a bundle that does not import
@@ -40,28 +40,116 @@ function toBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
+/** A payload `Map` with its entries prepared for encoding as a msgpack map (WSM-CDC-030). */
+class MapEntries {
+  constructor(readonly entries: [unknown, unknown][]) {}
+}
+
+/** Containers that hold a `MapEntries` at any depth, the `MapEntries` themselves included. */
+type MapHolders = WeakSet<object>;
+
+function holdsMap(value: unknown, holders: MapHolders): boolean {
+  return value !== null && typeof value === 'object' && holders.has(value);
+}
+
 /**
- * Re-type every `ArrayBuffer` as a `Uint8Array` before encoding: the encoder writes a bare
- * `ArrayBuffer` as an empty map (WSM-CDC-008). Subtrees without bytes are returned as they are, not
- * copied.
+ * Prepare a payload for the encoder, which writes a bare `ArrayBuffer`, a `Map` and a `Set` as an
+ * empty map.
+ *
+ * Every `ArrayBuffer` becomes a `Uint8Array` (WSM-CDC-008) and every `Map` a `MapEntries`, added to
+ * `holders` with every container above it (WSM-CDC-030). A `Set` or a map key that is not a string or
+ * a number throws `TypeError`. Subtrees without any of these are returned as they are, not copied.
  */
-function asViews(value: unknown): unknown {
+function prepare(value: unknown, holders: MapHolders): unknown {
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) return value;
 
+  if (value instanceof Set) {
+    throw new TypeError('the msgpack codec cannot encode a Set: msgpack has no set type (WSM-CDC-030)');
+  }
+
+  if (value instanceof Map) {
+    const entries = [...(value as Map<unknown, unknown>)].map(([key, item]): [unknown, unknown] => {
+      if (typeof key !== 'string' && typeof key !== 'number') {
+        throw new TypeError(
+          `the msgpack codec cannot encode a Map key of type ${key === null ? 'null' : typeof key}: ` +
+            'map keys must be strings or numbers (WSM-CDC-030)',
+        );
+      }
+      return [key, prepare(item, holders)];
+    });
+    const node = new MapEntries(entries);
+    holders.add(node);
+    return node;
+  }
+
   if (Array.isArray(value)) {
-    const mapped = value.map((item) => asViews(item));
-    return mapped.some((item, index) => item !== value[index]) ? mapped : value;
+    const mapped = value.map((item) => prepare(item, holders));
+    const result = mapped.some((item, index) => item !== value[index]) ? mapped : value;
+    if (mapped.some((item) => holdsMap(item, holders))) holders.add(result);
+    return result;
   }
 
   if (value !== null && typeof value === 'object') {
     const entries = Object.entries(value as Record<string, unknown>);
-    const mapped = entries.map(([key, item]) => [key, asViews(item)] as const);
-    if (mapped.every(([, item], index) => item === entries[index][1])) return value;
-    return Object.fromEntries(mapped);
+    const mapped = entries.map(([key, item]) => [key, prepare(item, holders)] as const);
+    const result = mapped.every(([, item], index) => item === entries[index][1]) ? value : Object.fromEntries(mapped);
+    if (mapped.some(([, item]) => holdsMap(item, holders))) holders.add(result);
+    return result;
   }
 
   return value;
+}
+
+/** A msgpack array or map header for `size` elements. */
+function header(size: number, fix: number, size16: number, size32: number): Uint8Array {
+  if (size < 16) return Uint8Array.of(fix + size);
+  if (size < 0x10000) return Uint8Array.of(size16, size >>> 8, size & 0xff);
+  return Uint8Array.of(size32, size >>> 24, (size >>> 16) & 0xff, (size >>> 8) & 0xff, size & 0xff);
+}
+
+/**
+ * Append the encoding of a prepared value to `chunks`.
+ *
+ * The encoder writes every map key as a string, so a container holding a `MapEntries` is written
+ * here header by header; every other subtree goes to the encoder whole.
+ */
+function packInto(value: unknown, holders: MapHolders, chunks: Uint8Array[]): void {
+  if (!holdsMap(value, holders)) {
+    chunks.push(msgpackEncode(value));
+  } else if (value instanceof MapEntries) {
+    chunks.push(header(value.entries.length, 0x80, 0xde, 0xdf));
+    value.entries.forEach(([key, item]) => {
+      chunks.push(msgpackEncode(key));
+      packInto(item, holders, chunks);
+    });
+  } else if (Array.isArray(value)) {
+    chunks.push(header(value.length, 0x90, 0xdc, 0xdd));
+    value.forEach((item) => packInto(item, holders, chunks));
+  } else {
+    const entries = Object.entries(value as Record<string, unknown>);
+    chunks.push(header(entries.length, 0x80, 0xde, 0xdf));
+    entries.forEach(([key, item]) => {
+      chunks.push(msgpackEncode(key));
+      packInto(item, holders, chunks);
+    });
+  }
+}
+
+/** Encode a payload or a frame mapping into a buffer of its own. */
+function pack(value: unknown): ArrayBuffer {
+  const holders: MapHolders = new WeakSet();
+  const prepared = prepare(value, holders);
+  if (!holdsMap(prepared, holders)) return toBuffer(msgpackEncode(prepared));
+
+  const chunks: Uint8Array[] = [];
+  packInto(prepared, holders, chunks);
+  const out = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
+  chunks.reduce((offset, chunk) => {
+    out.set(chunk, offset);
+    return offset + chunk.byteLength;
+  }, 0);
+  return out.buffer;
 }
 
 /**
@@ -115,7 +203,7 @@ export class MsgpackCodec implements Codec {
   readonly binary = true;
 
   encode(frame: Frame): ArrayBuffer {
-    return toBuffer(msgpackEncode(asViews(toMapping(frame))));
+    return pack(toMapping(frame));
   }
 
   decode(message: string | ArrayBuffer): Frame {
@@ -127,7 +215,7 @@ export class MsgpackCodec implements Codec {
   }
 
   encodePayload(payload: unknown): ArrayBuffer {
-    return toBuffer(msgpackEncode(asViews(payload)));
+    return pack(payload);
   }
 
   decodePayload(data: string | ArrayBuffer): unknown {

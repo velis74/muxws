@@ -537,6 +537,13 @@ in every language.
   that pair MUST NOT ship.
 - **WSM-CDC-008** Under a binary codec, raw bytes are a first-class payload type. Under JSON they are
   not, and muxws MUST NOT base64-encode bytes on the application's behalf.
+- **WSM-CDC-030** A TypeScript `Map` or `Set` in a payload or in `headers` MUST be encoded with all
+  its entries or raise `TypeError`, never encoded as an empty map. Under msgpack, a `Map` encodes as a
+  msgpack map holding every entry, each key with its own msgpack type; a key that is not a string or
+  a number raises `TypeError`, because `@msgpack/msgpack` decodes no other key type. A decoded map is
+  a `dict` in Python (an integer key stays an integer) and a plain object in TypeScript (a number key
+  becomes a string). A `Set` raises `TypeError` under msgpack, which has no set type, as Python's
+  `msgpack` does for a `set`. Under JSON, `Map` and `Set` raise `TypeError`.
 - **WSM-CDC-010** The codec name MUST be read from deployment configuration, not from a call
   argument: Python `os.environ["MUXWS_CODEC"]` via a `muxws.conf.settings` singleton (default
   `"json"`), TypeScript `import.meta.env.VITE_MUXWS_CODEC` (default `"json"`).

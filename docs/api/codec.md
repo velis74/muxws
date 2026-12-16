@@ -289,7 +289,9 @@ choose integer widths and map formats differently, and both encodings are valid.
 ports assert round-trip only.
 
 Both ports accept maps with integer keys. Python decodes `{1: "a"}` with an `int` key, TypeScript
-with the string key `"1"`, because JavaScript object keys are strings.
+with the string key `"1"`, because JavaScript object keys are strings. In TypeScript a `Map` encodes as
+a msgpack map with every entry, its keys as strings or numbers, so `new Map([[1, 'a']])` reaches Python
+as `{1: "a"}`; a key of any other type, and a `Set`, throw `TypeError` (WSM-CDC-030).
 
 ### Signature
 

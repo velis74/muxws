@@ -139,6 +139,12 @@ def test_a_payload_with_an_integer_map_key_decodes_without_closing_the_connectio
     assert codec.decode_payload(codec.encode_payload({1: "a"})) == {1: "a"}
 
 
+def test_a_set_payload_raises_type_error(codec: MsgpackCodec):
+    """WSM-CDC-030: msgpack has no set type; the TypeScript port throws for a `Set` the same way."""
+    with pytest.raises(TypeError):
+        codec.encode_payload({"tags": {1, 2}})
+
+
 def test_a_payload_containing_an_array_round_trips_as_a_list(codec: MsgpackCodec):
     """`use_list=True`. With `use_list=False` every array decodes to a tuple and WSM-CDC-006 fails."""
     payload = {"rows": [1, 2, [3, 4]]}
