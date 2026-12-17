@@ -308,7 +308,11 @@ function payloadLengthIn(message: string | ArrayBuffer, size: number, frame: Fra
   return size - encodedLength(message.slice(0, head)) - encodedLength(message.slice(message.length - tail));
 }
 
-/** The envelope's length before and after the payload in `message`, in units; null when the codec does not match. */
+/**
+ * The envelope's length before and after the payload in `message`, in units; null when the codec does not
+ * match. The span must cut each stand-in's own `encodePayload` output out of its encoding: an envelope that
+ * depends on the payload (a length prefix) is not located this way.
+ */
 function payloadSpan(message: string | ArrayBuffer, frame: Frame, codec: Codec): [number, number] | null {
   const left = unitsOf(codec.encode({ ...frame, payload: null }));
   const right = unitsOf(codec.encode({ ...frame, payload: 0 }));
@@ -323,7 +327,20 @@ function payloadSpan(message: string | ArrayBuffer, frame: Frame, codec: Codec):
   for (let index = 1; matches && index <= tail; index += 1) {
     matches = whole[whole.length - index] === left[left.length - index];
   }
+  matches =
+    matches &&
+    sameUnits(left, head, left.length - tail, unitsOf(codec.encodePayload(null))) &&
+    sameUnits(right, head, right.length - tail, unitsOf(codec.encodePayload(0)));
   return matches ? [head, tail] : null;
+}
+
+/** Whether `units[start..end)` equals `expected`. */
+function sameUnits(units: string | Uint8Array, start: number, end: number, expected: string | Uint8Array): boolean {
+  if (end - start !== expected.length) return false;
+  for (let index = 0; index < expected.length; index += 1) {
+    if (units[start + index] !== expected[index]) return false;
+  }
+  return true;
 }
 
 /** WSM-FRG-021: the headers do not fit in one fragment, and headers are never fragmented. */

@@ -13,9 +13,11 @@ from muxws.fragment import (
     _floor_boundary,
     _next_boundary,
     Assembler,
+    encode_fragments,
     encoded_length,
     iter_fragments,
     MAX_FRAME_BYTES,
+    prepare_frame,
     split_frame,
 )
 from muxws.frames import ABSENT, Frame, from_mapping, to_mapping
@@ -571,3 +573,31 @@ def test_encode_calls_to_split_one_megabyte_stay_under_the_bound():
     )
     assert per_fragment < 40, report
     assert ratio < 40, report
+
+
+class _LengthPrefixCodec(JsonCodec):
+    """JSON with the message's length in front: an envelope that depends on the payload."""
+
+    name = "length-prefix"
+
+    def encode(self, frame: Frame) -> str:
+        body = super().encode(frame)
+        return f"{len(body)}|{body}"
+
+    def decode(self, message: str | bytes) -> Frame:
+        return super().decode(str(message).split("|", 1)[1])
+
+
+def test_a_payload_dependent_envelope_counts_and_fragments_the_payload_alone():
+    codec = _LengthPrefixCodec()
+    payload = {"t": "abc" * 100}
+
+    frame = Frame("open", stream=1, payload=payload, end=True)
+
+    whole = prepare_frame(frame, MAX_FRAME_BYTES, codec, keep_payload=True, count_payload=True)
+    fragmented = prepare_frame(frame, 128, codec)
+    parts = [part for part, _message, _payload_bytes in encode_fragments(fragmented, 128, codec)]
+
+    assert whole.payload_bytes == len(codec.encode_payload(payload))
+    assert len(parts) > 1
+    assert _reassemble(parts, codec) == payload

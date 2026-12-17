@@ -284,7 +284,11 @@ def _payload_length_in(message: str | bytes, size: int, frame: Frame, codec: Cod
 
 
 def _payload_span(message: str | bytes, frame: Frame, codec: Codec) -> tuple[int, int] | None:
-    """The envelope's length before and after the payload in `message`; None when the codec does not match."""
+    """The envelope's length before and after the payload in `message`; None when the codec does not match.
+
+    The span must cut each stand-in's own `encode_payload` output out of its encoding: an envelope
+    that depends on the payload (a length prefix) is not located this way.
+    """
     left = codec.encode(replace(frame, payload=None))
     right = codec.encode(replace(frame, payload=0))
     head = _common_prefix(left, right)
@@ -294,6 +298,8 @@ def _payload_span(message: str | bytes, frame: Frame, codec: Codec) -> tuple[int
         and head + tail <= len(message)
         and message[:head] == left[:head]
         and message[len(message) - tail :] == left[len(left) - tail :]
+        and left[head : len(left) - tail] == codec.encode_payload(None)
+        and right[head : len(right) - tail] == codec.encode_payload(0)
     ):
         return head, tail
     return None
