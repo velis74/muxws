@@ -60,9 +60,9 @@ class StreamQueue:
         self._waiting: deque[Frame | EncodedFrame] = deque()
         #: The fragment already sliced and encoded and not yet handed to the socket; at most one
         #: (WSM-FRG-018).
-        self._prepared: tuple[Frame, str | bytes] | None = None
+        self._prepared: tuple[Frame, str | bytes, int | None] | None = None
         #: The lazy remainder of the payload in flight, if this stream is mid-fragmentation.
-        self._fragments: Iterator[tuple[Frame, str | bytes]] | None = None
+        self._fragments: Iterator[tuple[Frame, str | bytes, int | None]] | None = None
         #: Set when the last `prepare` raised while slicing the first fragment of an `open`.
         self.failed_unsent_open = False
 
@@ -108,8 +108,8 @@ class StreamQueue:
             self.failed_unsent_open = _frame_of(item).type == "open"
             raise
 
-    def take(self) -> tuple[Frame, str | bytes] | None:
-        """Hand over the prepared fragment and its encoding. The next one is sliced by `prepare`."""
+    def take(self) -> tuple[Frame, str | bytes, int | None] | None:
+        """Hand over the prepared fragment, its encoding and its payload bytes. `prepare` slices the next one."""
         prepared, self._prepared = self._prepared, None
         return prepared
 
@@ -193,8 +193,11 @@ class Writer:
         prepared = await self.next_message()
         return prepared[0] if prepared is not None else None
 
-    async def next_message(self) -> tuple[Frame, str | bytes] | None:
-        """The next frame to put on the wire and its encoded message; as `next_frame`."""
+    async def next_message(self) -> tuple[Frame, str | bytes, int | None] | None:
+        """The next frame to put on the wire, its encoded message and its payload bytes; as `next_frame`.
+
+        The payload bytes are those of `encode_fragments`.
+        """
         while True:
             if self._stopped:
                 return None
@@ -210,7 +213,7 @@ class Writer:
             if self._stopped:
                 return None
 
-    def _rotate(self) -> tuple[Frame, str | bytes] | None:
+    def _rotate(self) -> tuple[Frame, str | bytes, int | None] | None:
         """One full turn of the rotation, at most.
 
         Every lane is polled once before any lane is polled twice, so a stream sending a large payload

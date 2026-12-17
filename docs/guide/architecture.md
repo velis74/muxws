@@ -85,8 +85,9 @@ This gives two properties:
 A single FIFO queue of frames anywhere on this path would break both properties: the order would be
 fixed at enqueue time, and later stages could not interleave streams.
 
-Encoding happens inside the writer, so a payload the codec rejects (for example `bytes` under JSON)
-fails only that stream, with an internal-error reset, and the connection stays open.
+Each call that sends a frame encodes it before it is queued (WSM-ERR-017), so a payload the codec rejects
+(for example `bytes` under JSON) raises the codec's error from that call, nothing is sent, and the stream
+and the connection stay usable.
 
 ### 5. The reconnect helper
 

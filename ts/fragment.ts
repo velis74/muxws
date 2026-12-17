@@ -199,13 +199,15 @@ export function* iterFragments(frame: Frame, cap: number = MAX_FRAME_BYTES, code
  *
  * `message` is the encoded frame when it fits under the cap; otherwise `payload` is the encoded payload
  * the fragments are sliced from. `frame` carries the payload only when `prepareFrame` was asked to keep
- * it; the writer needs the other fields only.
+ * it; the writer needs the other fields only. `payloadBytes` is the length of the payload's encoding
+ * inside `message`, when `prepareFrame` was asked to count it.
  */
 export class EncodedFrame {
   constructor(
     readonly frame: Frame,
     readonly message: string | ArrayBuffer | null,
     readonly payload: string | ArrayBuffer | null,
+    readonly payloadBytes: number | null = null,
   ) {}
 }
 
@@ -236,13 +238,24 @@ function copied(value: unknown): unknown {
  * frame's encoding. Throws the codec's error for a value it cannot encode, and `ProtocolError` for a
  * frame over the cap that has no payload, or whose headers or trailers do not fit in one fragment
  * (WSM-FRG-020/021). A frame over the cap keeps copies of its headers and trailers (plain objects,
- * arrays, `Map`s, binary values), so its fragments carry them as they were at this call.
+ * arrays, `Map`s, binary values), so its fragments carry them as they were at this call. Unless
+ * `keepPayload`, the returned frame has no payload. With `countPayload`, a frame that fits under the cap
+ * carries the length of its payload's encoding (`EncodedFrame.payloadBytes`).
  */
-export function prepareFrame(source: Frame, cap: number, codec: Codec, keepPayload = false): EncodedFrame {
+export function prepareFrame(
+  source: Frame,
+  cap: number,
+  codec: Codec,
+  keepPayload = false,
+  countPayload = false,
+): EncodedFrame {
   const message = codec.encode(source);
-  if (encodedLength(message) <= cap) {
+  const size = encodedLength(message);
+  if (size <= cap) {
+    const hasPayload = source.payload !== ABSENT && source.payload !== undefined;
+    const payloadBytes = countPayload && hasPayload ? payloadLengthIn(message, size, source, codec) : null;
     const kept = keepPayload || source.payload === ABSENT ? source : { ...source, payload: ABSENT };
-    return new EncodedFrame(kept, message, null);
+    return new EncodedFrame(kept, message, null, payloadBytes);
   }
   if (source.payload === ABSENT || source.payload === undefined) throw headersError(source, cap);
   const payload = payloadIn(message, source, codec);
@@ -279,6 +292,24 @@ function unitsOf(message: string | ArrayBuffer): string | Uint8Array {
  * not match that has its payload encoded again.
  */
 function payloadIn(message: string | ArrayBuffer, frame: Frame, codec: Codec): string | ArrayBuffer {
+  const span = payloadSpan(message, frame, codec);
+  if (span === null) return codec.encodePayload(frame.payload);
+  const [head, tail] = span;
+  if (typeof message === 'string') return message.slice(head, message.length - tail);
+  return message.slice(head, message.byteLength - tail);
+}
+
+/** `encodedLength` of `payloadIn(message, frame, codec)`, without copying the payload; `size` is `message`'s. */
+function payloadLengthIn(message: string | ArrayBuffer, size: number, frame: Frame, codec: Codec): number {
+  const span = payloadSpan(message, frame, codec);
+  if (span === null) return encodedLength(codec.encodePayload(frame.payload));
+  const [head, tail] = span;
+  if (typeof message !== 'string') return size - head - tail;
+  return size - encodedLength(message.slice(0, head)) - encodedLength(message.slice(message.length - tail));
+}
+
+/** The envelope's length before and after the payload in `message`, in units; null when the codec does not match. */
+function payloadSpan(message: string | ArrayBuffer, frame: Frame, codec: Codec): [number, number] | null {
   const left = unitsOf(codec.encode({ ...frame, payload: null }));
   const right = unitsOf(codec.encode({ ...frame, payload: 0 }));
   const whole = unitsOf(message);
@@ -287,15 +318,12 @@ function payloadIn(message: string | ArrayBuffer, frame: Frame, codec: Codec): s
   while (head < limit && left[head] === right[head]) head += 1;
   let tail = 0;
   while (tail < limit && left[left.length - 1 - tail] === right[right.length - 1 - tail]) tail += 1;
-  const fits = head + tail < left.length && head + tail <= whole.length;
-  let matches = fits;
+  let matches = head + tail < left.length && head + tail <= whole.length;
   for (let index = 0; matches && index < head; index += 1) matches = whole[index] === left[index];
   for (let index = 1; matches && index <= tail; index += 1) {
     matches = whole[whole.length - index] === left[left.length - index];
   }
-  if (!matches) return codec.encodePayload(frame.payload);
-  if (typeof message === 'string') return message.slice(head, message.length - tail);
-  return message.slice(head, message.byteLength - tail);
+  return matches ? [head, tail] : null;
 }
 
 /** WSM-FRG-021: the headers do not fit in one fragment, and headers are never fragmented. */
@@ -309,12 +337,14 @@ function headersError(frame: Frame, cap: number): ProtocolError {
 /**
  * `iterFragments` with each frame's encoded message: what the writer puts on the socket. An
  * `EncodedFrame` is not encoded again: its message is yielded as it is, or its encoded payload is sliced.
+ * The third item is the length of the payload's encoding in the message: a fragment's length, an
+ * `EncodedFrame`'s `payloadBytes`, otherwise null.
  */
 export function* encodeFragments(
   item: Frame | EncodedFrame,
   cap: number = MAX_FRAME_BYTES,
   codec?: Codec,
-): Generator<[Frame, string | ArrayBuffer]> {
+): Generator<[Frame, string | ArrayBuffer, number | null]> {
   if (codec === undefined) {
     throw new ProtocolError('splitFrame requires a codec: fragment boundaries are defined over its output');
   }
@@ -328,7 +358,7 @@ export function* encodeFragments(
     const given = item instanceof EncodedFrame ? item.message : null;
     const message = given ?? codec.encode(frame);
     if (encodedLength(message) <= cap) {
-      yield [frame, message];
+      yield [frame, message, item instanceof EncodedFrame ? item.payloadBytes : null];
       return;
     }
     if (frame.payload === ABSENT || frame.payload === undefined) {
@@ -360,7 +390,7 @@ export function* encodeFragments(
       const tail = fragmentFrame(frame, sliceUnits(units, position, total - position), { first, last: true });
       const message = codec.encode(tail);
       if (encodedLength(message) <= cap) {
-        yield [tail, message];
+        yield [tail, message, total - position];
         return;
       }
     }
@@ -380,7 +410,7 @@ export function* encodeFragments(
       message = codec.encode(candidate);
     }
 
-    yield [candidate, message];
+    yield [candidate, message, count];
     emitted += 1;
     position += count;
   }

@@ -322,6 +322,32 @@ describe('a streamed exchange and maxPayloads', () => {
     });
   });
 
+  it.each([
+    ['json', 10, 21],
+    ['json', 100_000, 100_011],
+    ['msgpack', 10, 17],
+    ['msgpack', 100_000, 100_011],
+  ])('counts the bytes of a sent payload as the call encoded it (%s, %i characters)', async (codec, length, bytes) => {
+    pair = await startPair(
+      async (payload, stream) => {
+        await stream.reply({ answer: payload });
+      },
+      { codec: codec === 'msgpack' ? new MsgpackCodec() : undefined },
+    );
+    // An `onFrame` handler keeps the payload object on the queued frame (WSM-OBS-003).
+    pair.client.onFrame(() => undefined);
+    const payload = { text: 'y'.repeat(length) };
+
+    const stream = pair.client.open(payload, { end: true });
+    // Changed before the writer sends the `open`; the frame carries the payload as it was at the call.
+    payload.text = 'z';
+    await stream;
+
+    const { client, server } = await bothSides(pair, stream.id);
+    expect(client.request.bytes).toBe(bytes);
+    expect(server.request.bytes).toBe(bytes);
+  });
+
   it('counts written frames only: a payload a reset drops adds no bytes', async () => {
     pair = await startPair(async (_payload, stream) => {
       await new Promise<void>((resolve) => {

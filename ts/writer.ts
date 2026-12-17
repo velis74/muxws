@@ -23,8 +23,8 @@ import type { Frame } from './frames';
  */
 export const CONNECTION_LANE = 0;
 
-/** A frame ready for the socket and its encoded message. */
-export type Prepared = [Frame, string | ArrayBuffer];
+/** A frame ready for the socket, its encoded message and its payload bytes (`encodeFragments`). */
+export type Prepared = [Frame, string | ArrayBuffer, number | null];
 
 /**
  * A frame on one lane could not be encoded.

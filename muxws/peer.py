@@ -463,9 +463,16 @@ class Peer:
     def _prepare_frame(self, frame: Frame) -> EncodedFrame:
         """Encode `frame` now; raise what would keep the writer from sending it (WSM-ERR-017).
 
-        The payload is kept only for the `on_frame` handlers registered now (WSM-OBS-003).
+        The payload is kept only for the `on_frame` handlers registered now (WSM-OBS-003), and its
+        encoded length is counted only for the `on_exchange` handlers registered now (WSM-OBS-012).
         """
-        return prepare_frame(frame, self._max_frame_bytes, self._codec, keep_payload=bool(self._frame_handlers))
+        return prepare_frame(
+            frame,
+            self._max_frame_bytes,
+            self._codec,
+            keep_payload=bool(self._frame_handlers),
+            count_payload=bool(self._exchange_handlers),
+        )
 
     def _enqueue_reset(self, stream_id: int, code: ResetCode, reason: str | None) -> None:
         """Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`)."""
@@ -481,7 +488,7 @@ class Peer:
                 continue
             if prepared is None:
                 return
-            frame, encoded = prepared
+            frame, encoded, payload_bytes = prepared
             try:
                 self._report_frame("tx", frame, encoded)
                 if self._codec.binary:
@@ -491,7 +498,7 @@ class Peer:
                 # Exchange bookkeeping only while a handler is registered or an exchange waits.
                 recording = frame.stream is not None and bool(self._exchange_handlers or self._pending_exchanges)
                 if recording:
-                    self._count_written(frame)
+                    self._count_written(frame, payload_bytes)
                 # Fragment n+1 is sliced after fragment n has reached the socket (WSM-FRG-018).
                 self._writer.advance(frame.stream if frame.stream is not None else CONNECTION_LANE)
                 if recording:
@@ -1369,16 +1376,20 @@ class Peer:
             stream, record = pending
         return record.side(stream.local)  # type: ignore[union-attr]
 
-    def _count_written(self, frame: Frame) -> None:
-        """Add the payload bytes of a written `open` or `data` frame to its stream's record."""
+    def _count_written(self, frame: Frame, payload_bytes: int | None) -> None:
+        """Add the payload bytes of a written `open` or `data` frame to its stream's record.
+
+        `payload_bytes` is the writer's count from the frame's encoding (`encode_fragments`); without
+        one, the frame's payload is measured.
+        """
         if frame.type not in ("open", "data"):
             return
         side = self._recording_side(frame.stream)  # type: ignore[arg-type]
         if side is not None:
-            side.size += self._payload_bytes(frame)
+            side.size += payload_bytes if payload_bytes is not None else self._payload_bytes(frame)
 
     def _payload_bytes(self, frame: Frame) -> int:
-        """Payload bytes of an `open` or `data` frame (WSM-OBS-012).
+        """Payload bytes of a received `open` or `data` frame (WSM-OBS-012).
 
         A fragment's own length; a whole payload, which fits in one frame, encoded again with
         `encode_payload`. A payload `encode_payload` cannot encode counts 0: counting never fails the

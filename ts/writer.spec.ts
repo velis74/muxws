@@ -32,7 +32,7 @@ function big(size = 4000): Record<string, unknown> {
  * lane is removed.
  */
 interface WriterInternals {
-  rotate(): [Frame, string | ArrayBuffer] | null;
+  rotate(): [Frame, string | ArrayBuffer, number | null] | null;
   queues: Map<number, StreamQueue>;
 }
 

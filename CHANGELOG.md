@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ExchangeSideName`.
 - `ExchangeSide.bytes` (TypeScript `bytes`, optional in the `ExchangeSide` interface and always set on an
   `Exchange`'s sides), also `bytes` in each side of the `as_dict` record: the encoded size of the side's payloads
-  under the peer's codec, fragments as sent, written by this peer or received from the remote; frame envelopes,
-  headers and trailers not counted. Both peers report the same number when they encode the payloads to the same
-  length; Python and TypeScript can write a number differently (JSON `1.0` and `1`) (WSM-OBS-012).
+  under the peer's codec, fragments as sent, written by this peer (as the call that sent the payload encoded it)
+  or received from the remote; frame envelopes, headers and trailers not counted. Both peers report the same
+  number when they encode the payloads to the same length; Python and TypeScript can write a number differently
+  (JSON `1.0` and `1`) (WSM-OBS-012).
 
 ### Changed
 
@@ -29,9 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on it have been written or dropped, instead of when it left the stream table (WSM-OBS-004).
 - The exchange log recipe (`docs/examples/exchange_logging.py`, `exchange-logging.ts`) redacts payloads in place
   through the `payload` hook.
-
-### Changed
-
 - Python `MsgpackCodec` decodes the msgpack timestamp extension, also a TypeScript `Date`, as a `datetime` in UTC
   instead of `msgpack.Timestamp` (WSM-CDC-031). Migration: a receiver that calls `.to_datetime()` on such a value
   uses the value itself.
