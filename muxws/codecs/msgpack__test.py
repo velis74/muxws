@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import datetime
 import inspect
 import json
 
@@ -25,7 +26,7 @@ msgpack = pytest.importorskip("msgpack", reason="msgpack is an optional extra (W
 from muxws.codecs import get_codec, register_codec, registered_codecs  # noqa: E402
 from muxws.codecs.json_ import JsonCodec  # noqa: E402
 from muxws.codecs.msgpack_ import MsgpackCodec  # noqa: E402
-from muxws.errors import ProtocolError  # noqa: E402
+from muxws.errors import ProtocolError, ResetCode  # noqa: E402
 from muxws.fragment import Assembler, split_frame  # noqa: E402
 from muxws.frames import ABSENT, Frame, from_mapping  # noqa: E402
 from muxws.peer import Peer  # noqa: E402
@@ -137,6 +138,46 @@ def test_a_payload_with_an_integer_map_key_decodes_without_closing_the_connectio
     payloads, though with different results, since a JavaScript object key is a string.
     """
     assert codec.decode_payload(codec.encode_payload({1: "a"})) == {1: "a"}
+
+
+def test_a_set_payload_raises_type_error(codec: MsgpackCodec):
+    """WSM-CDC-030: msgpack has no set type; the TypeScript port throws for a `Set` the same way."""
+    with pytest.raises(TypeError):
+        codec.encode_payload({"tags": {1, 2}})
+
+
+# ---------------------------------------------------------------------- timestamps
+
+#: `{"at": new Date(Date.UTC(2026, 11, 16, 12, 0, 0, 123))}` as the TypeScript codec writes it.
+_TS_DATE_PAYLOAD = bytes.fromhex("81a26174d7ff1d5353006b227d40")
+
+
+def test_an_aware_datetime_round_trips_as_a_utc_datetime(codec: MsgpackCodec):
+    """WSM-CDC-031: the timestamp extension decodes as an aware `datetime` in UTC, microseconds kept."""
+    sent = datetime.datetime(2026, 12, 16, 13, 0, 0, 123_456, tzinfo=datetime.timezone(datetime.timedelta(hours=1)))
+    decoded = codec.decode_payload(codec.encode_payload({"at": [sent]}))
+    assert decoded == {"at": [sent]}
+    assert decoded["at"][0].tzinfo == datetime.timezone.utc
+    assert decoded["at"][0].microsecond == 123_456
+
+
+def test_a_typescript_date_decodes_as_a_datetime(codec: MsgpackCodec):
+    """WSM-CDC-031: a `Date` from the TypeScript port is a `datetime`, not a `msgpack.Timestamp`."""
+    assert codec.decode_payload(_TS_DATE_PAYLOAD) == {
+        "at": datetime.datetime(2026, 12, 16, 12, 0, 0, 123_000, tzinfo=datetime.timezone.utc)
+    }
+
+
+def test_a_naive_datetime_raises_value_error(codec: MsgpackCodec):
+    """WSM-CDC-031: a `datetime` without a timezone names no instant and is refused."""
+    with pytest.raises(ValueError, match="tzinfo=None"):
+        codec.encode_payload({"at": datetime.datetime(2026, 12, 16, 12, 0)})
+
+
+def test_the_json_codec_refuses_a_datetime():
+    """WSM-CDC-031: JSON has no time type; a `datetime` raises `TypeError` under `JsonCodec`."""
+    with pytest.raises(TypeError):
+        JsonCodec().encode_payload({"at": datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc)})
 
 
 def test_a_payload_containing_an_array_round_trips_as_a_list(codec: MsgpackCodec):
@@ -437,3 +478,41 @@ async def _stop(tasks: list[asyncio.Task[None]], *sockets: MemorySocket) -> None
     for task in tasks:
         # serve() is cancelled at the end of a test; exceptions it raises while cancelled are ignored.
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("fragmented", [False, True])
+async def test_a_timestamp_without_a_datetime_resets_its_stream_only(registered: MsgpackCodec, fragmented: bool):
+    """WSM-CDC-031: a timestamp after the year 9999 (a TypeScript `Date` can hold one) resets its stream.
+
+    The connection stays open and the next stream is answered.
+    """
+    left, right = memory_pair()
+    acceptor = Peer(right, codec=registered, is_dialer=False)
+    received: list[Any] = []
+    closes: list[Any] = []
+    acceptor.on_close(closes.append)
+
+    async def handler(payload: Any, stream: Any) -> None:
+        received.append(payload)
+        await stream.reply({"ok": True})
+
+    acceptor.on_stream(handler)
+    tasks = [asyncio.create_task(acceptor.serve())]
+    year_10000 = msgpack.Timestamp(253_402_300_800, 0)
+    try:
+        if fragmented:
+            right.inject(msgpack.packb({"type": "open", "stream": 1, "fragment": msgpack.packb({"at": year_10000})}))
+        else:
+            right.inject(msgpack.packb({"type": "open", "stream": 1, "payload": {"at": year_10000}, "end": True}))
+        right.inject(msgpack.packb({"type": "open", "stream": 3, "payload": {"n": 2}, "end": True}))
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+        sent = [msgpack.unpackb(message) for message in right.sent]
+        assert [(frame["type"], frame["stream"]) for frame in sent if frame.get("stream") == 1] == [("reset", 1)]
+        assert next(frame for frame in sent if frame.get("stream") == 1)["code"] == int(ResetCode.PROTOCOL_ERROR)
+        assert received == [{"n": 2}]
+        assert acceptor.is_open
+        assert closes == []
+    finally:
+        await _stop(tasks, left, right)

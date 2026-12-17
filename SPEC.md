@@ -256,7 +256,7 @@ every *other* stream, the connection is kept** (WSM-STM-024).
 
 | Level | Cases | Answer |
 |---|---|---|
-| stream | `data` after receiving `end`; a non-fragment frame mid-reassembly (WSM-FRG-033); an over-size frame the receiver declines (WSM-FRG-031); a payload over `max_payload_bytes` (WSM-FRG-032); an `open` beyond the receiver's concurrency limit (WSM-STM-036) | `reset` that stream: `PROTOCOL_ERROR`, except `PAYLOAD_TOO_LARGE` for the size cases and `REFUSED` for the concurrency case |
+| stream | `data` after receiving `end`; a payload, headers or trailers value the codec cannot decode in a message whose envelope it decodes (WSM-CDC-031); a non-fragment frame mid-reassembly (WSM-FRG-033); an over-size frame the receiver declines (WSM-FRG-031); a payload over `max_payload_bytes` (WSM-FRG-032); an `open` beyond the receiver's concurrency limit (WSM-STM-036) | `reset` that stream: `PROTOCOL_ERROR`, except `PAYLOAD_TOO_LARGE` for the size cases and `REFUSED` for the concurrency case |
 | connection | a message the codec cannot decode; a missing `type`; a wrong-parity stream id; an `open` whose id is not greater than that peer's highest previous open; a `data` or `reset` naming an id **above** the high-water mark | `goaway(PROTOCOL_ERROR)`, then close the socket |
 | neither | a `data` or `reset` for an id that is not live (closed, or never opened) but is **at or below** the high-water mark | ignore silently — no reset, no connection error, at most a counter |
 
@@ -595,6 +595,39 @@ in every language.
 - **WSM-CDC-029** The acceptor MUST log the same failure at refusal time, naming the offered codec,
   its own configured codec and both environment variables: the dialer's message does not contain the
   acceptor's configured codec, and the dialer cannot read the acceptor's log.
+- **WSM-CDC-030** A TypeScript `Map` or `Set` in a payload or in `headers` MUST be encoded with all
+  its entries or raise `TypeError`, never encoded as an empty map. Under msgpack, a `Map` encodes as a
+  msgpack map holding every entry, each key with its own msgpack type; a key that is not a string or
+  a number raises `TypeError`. A `Set` raises `TypeError` under msgpack, which has no set type, as
+  Python's `msgpack` does for a `set`. Under JSON, `Map` and `Set` raise `TypeError`. Nesting through
+  a `Map` counts towards the encoder's limit of 100 levels like nesting through objects and arrays,
+  and beyond it raises the encoder's own error (`Too deep objects in depth 101`).
+  The TypeScript msgpack decoder accepts only string and number map keys and refuses the key
+  `"__proto__"`; a message holding any other key fails to decode (WSM-FRM-005). Python's codec encodes
+  every key `msgpack` packs (`bool`, `None`, `bytes`, a tuple), so a Python application talking to a
+  TypeScript peer MUST NOT use other keys; between two Python peers they round-trip. A decoded map is
+  a `dict` in Python (an integer key stays an integer) and a plain object in TypeScript (a number key
+  becomes a string): the keys `1` and `"1"` of one map become one property holding the later entry's
+  value, and an integer key above 2^53 loses precision. A TypeScript number key that is not a safe
+  integer (`2 ** 60`) encodes as a float and decodes in Python as a `float`.
+- **WSM-CDC-031** Under msgpack, a point in time MUST cross as the msgpack timestamp extension (type
+  -1) and decode as the language's own time type: a TypeScript `Date` and a timezone-aware Python
+  `datetime` encode as the extension; the extension decodes as a `Date` in TypeScript and as a
+  `datetime` in UTC (`tzinfo` = `timezone.utc`) in Python, at any depth of a payload or headers. A
+  `Date` carries milliseconds and a `datetime` microseconds, so a `datetime` reaching TypeScript loses
+  its sub-millisecond part. A naive `datetime` names no instant and MUST raise `ValueError`. Under
+  JSON, which has no time type, a TypeScript `Date` encodes as its ISO 8601 string (`toJSON()`) and
+  decodes as that string; a Python `datetime` raises `TypeError`. An invalid `Date` (`getTime()` is
+  `NaN`) names no instant and MUST raise `TypeError` under msgpack; under JSON it encodes as `null`. A
+  timestamp the receiving port's time type cannot hold is a value the codec cannot decode: Python
+  (years 1 to 9999) MUST reset the stream of the frame carrying it with `PROTOCOL_ERROR` and keep the
+  connection, whether the frame is whole or fragmented (WSM-STM-024); TypeScript decodes a timestamp
+  outside a `Date`'s range (±8.64e15 ms) as an invalid `Date`.
+  Test: `msgpack__test.py::test_an_aware_datetime_round_trips_as_a_utc_datetime`,
+  `msgpack__test.py::test_a_timestamp_without_a_datetime_resets_its_stream_only`, `ts/msgpack.spec.ts`
+  *"throws TypeError for an invalid Date, in a payload and in headers; json sends null"*,
+  `msgpack__test.py::test_a_typescript_date_decodes_as_a_datetime`, `ts/msgpack.spec.ts`
+  *"decodes a Python datetime as a Date"*, and `interop/drive.sh` under msgpack (both directions).
 
 ### 5.5 `WSM-CON-` — connection lifecycle
 
@@ -792,6 +825,29 @@ not part of this tree.
   own"*, *"keeps node:net as a real import in the build for the unix dial"*.
   **The platform-`WebSocket` entry point does not satisfy the first sentence
   ([backlog item](https://taiga.velis.si/project/velis74-dynamic-forms/us/1460)).**
+- **WSM-ERR-017** A payload, headers or trailers the codec cannot encode MUST fail only the call
+  that sends them, never their stream or the connection. Every frame an application call sends, the
+  `open` of `open()`, `request()` and `notify()` and the `data` frame of `send()`, `send_headers()`,
+  `end()` and `reply()`, MUST be encoded, and checked against the fragmenter's limits
+  (WSM-FRG-020/021), by the call, before anything is enqueued. The codec's error MUST be raised out of
+  that call unchanged, and headers or trailers that do not fit in one frame MUST raise
+  `ProtocolError`; in both cases nothing is enqueued, no stream id is allocated, this side's reply
+  headers stay unsent, and the stream can still send. On this side's first frame of a stream the
+  remote opened, the reply headers interceptors run before the frame is encoded, and the frame
+  carries the headers they leave; when the encoding fails they have run and their result is not
+  kept (WSM-API-028). The frame is sent as it was encoded by the call: a later change to its payload,
+  headers or trailers MUST NOT change what is sent. The `reset` of a handler that raised MUST be sent
+  without the serialised error payload when that payload cannot be sent (WSM-STM-034).
+  Test: `peer_test.py::test_a_reply_the_codec_cannot_encode_raises_to_the_caller_and_keeps_the_stream`,
+  `peer_test.py::test_a_send_the_codec_cannot_encode_raises_to_the_caller_and_keeps_the_stream`,
+  `peer_test.py::test_an_open_the_codec_cannot_encode_raises_and_allocates_no_id`,
+  `peer_test.py::test_a_refused_reply_leaves_the_reply_headers_unsent`,
+  `peer_test.py::test_reply_headers_an_interceptor_changes_are_sent`,
+  `peer_test.py::test_a_closing_frame_the_fragmenter_refuses_raises_to_the_caller`,
+  `peer_test.py::test_a_notify_the_codec_cannot_encode_raises_and_allocates_no_id`,
+  `peer_test.py::test_a_notify_with_headers_over_one_frame_raises_and_allocates_no_id`,
+  `peer_test.py::test_a_reply_is_sent_as_it_was_when_reply_was_called`,
+  `peer_test.py::test_a_handler_error_payload_the_codec_cannot_encode_is_left_out_of_the_reset`.
 
 ### 5.7 `WSM-FRG-` — sizes and fragmentation
 
@@ -879,7 +935,8 @@ not part of this tree.
   `::test_each_unknown_frame_type_is_logged_once`.
 - **WSM-FRM-004** `payload` and `fragment` MUST NOT both appear on one frame.
 - **WSM-FRM-005** A frame missing `type`, or a message the configured codec refuses to decode, is a
-  **connection-level** protocol error (§4.3).
+  **connection-level** protocol error (§4.3), except a message whose envelope decodes and whose
+  payload, headers or trailers hold a value that does not (WSM-CDC-031), which resets its stream.
 - **WSM-FRM-006** muxws MUST NOT define any message vocabulary inside `payload`: no `kind` field, no
   reserved key, no discriminator of any sort.
 - **WSM-FRM-010** `open` opens a stream. Sender: either peer, using its own parity. Fields: `stream`
@@ -998,8 +1055,10 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
 
 - **WSM-OBS-002** The peer MUST NOT log payload *contents* at any level — application data routinely
   contains secrets.
-- **WSM-OBS-003** `peer.on_frame(handler)` MUST receive `(direction, frame, byte_length)` before
-  encode and after decode.
+- **WSM-OBS-003** `peer.on_frame(handler)` MUST receive `(direction, frame, byte_length)` for an
+  outgoing frame when the writer sends it and for an incoming frame after decode. An outgoing frame
+  an application call sends is encoded by that call (WSM-ERR-017); it carries its payload when the
+  handler was registered before the call.
 - **WSM-OBS-004** `peer.on_exchange(handler, max_payloads=100)` (TypeScript
   `onExchange(handler, { maxPayloads })`) MUST call every registered handler, in registration order, exactly
   once per `Stream` object the peer creates (local `open`, `request`, `notify`, or an accepted remote `open`),
@@ -1055,10 +1114,13 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
 - **WSM-OBS-012** `ExchangeSide.bytes` MUST be the encoded size of the side's payloads under this peer's codec,
   fragments as sent, regardless of `max_payloads`: for this peer's side the payloads of the `open` and `data`
   frames it wrote, counted when written, for the remote's side those of the frames it received, counted on
-  receipt. A fragment counts the encoded length of its `fragment` value (WSM-FRG-002). A whole payload counts
-  the encoded length of `encode_payload(payload)`; it fits in one frame, so the cost is bounded, and the peer
-  computes it only for a recorded stream. A payload `encode_payload` cannot encode adds nothing, and counting
-  MUST NOT fail the read or write loop. A frame without a payload, envelopes, headers, trailers and `reset`
+  receipt. A fragment counts the encoded length of its `fragment` value (WSM-FRG-002). A whole payload this peer
+  writes counts the length of the payload's encoding in the frame the call encoded (WSM-ERR-017), so a change
+  the application makes to the payload object after the call does not change the count; the peer measures it
+  at the call only while an `on_exchange` handler is registered. A whole payload received counts the encoded
+  length of `encode_payload(payload)`; it fits in one frame, so the cost is bounded, and the peer computes it
+  only for a recorded stream. A payload `encode_payload` cannot encode adds nothing, and counting MUST NOT fail
+  the read or write loop. A frame without a payload, envelopes, headers, trailers and `reset`
   frames count nothing, and a payload dropped before it was written counts nothing. A peer with no handler
   registered and no exchange waiting for its frames MUST do no exchange bookkeeping per written frame. Both
   peers report the same `bytes` for a side of a stream when their codecs encode its payloads to the same length

@@ -10,6 +10,7 @@ import random
 import time
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, TYPE_CHECKING
 
@@ -24,9 +25,10 @@ from muxws.errors import (
     ResetCode,
     StreamReset,
     StreamTimeout,
+    UndecodableValue,
 )
 from muxws.exchange import checked_max_payloads, Exchange, ExchangeHandler, ExchangeRecorder, SideRecord
-from muxws.fragment import encoded_length, MAX_FRAME_BYTES
+from muxws.fragment import encoded_length, EncodedFrame, MAX_FRAME_BYTES, prepare_frame
 from muxws.frames import ABSENT, Frame
 from muxws.lifecycle import GoawayState, MAX_STREAM_ID, new_nonce, PingRegistry
 from muxws.observability import CloseReason, log_frame
@@ -262,7 +264,7 @@ class Peer:
                 logger.exception("muxws conn=%s an on_reconnect handler raised", self.id)
 
     def on_frame(self, handler: Callable[[str, Frame, int], None]) -> Callable[[str, Frame, int], None]:
-        """`(direction, frame, byte_length)`, before encode and after decode (WSM-OBS-003)."""
+        """`(direction, frame, byte_length)`, when the writer sends a frame and after decode (WSM-OBS-003)."""
         self._frame_handlers.append(handler)
         return handler
 
@@ -352,13 +354,18 @@ class Peer:
                 f"stream ids are exhausted at {MAX_STREAM_ID}; this connection can open no more (WSM-SID-007)"
             )
         stream_id = self._next_id
+        end = end or oneway
+        # Encoded before the id is allocated, so the codec's error is raised here and the id stays
+        # free (WSM-ERR-017).
+        frame = self._prepare_frame(
+            Frame("open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway)
+        )
         self._next_id += 2
         self._highest_local_open = stream_id
         if self._exhausted():
             self._begin_exhaustion_shutdown()
         stream = Stream(self, stream_id, headers=headers, payload=payload, local=True)
         stream.oneway = oneway
-        end = end or oneway
         if self._exchange_handlers:
             record = stream._exchange = ExchangeRecorder(self.id, self._exchange_limit)
             record.request.headers = headers
@@ -368,7 +375,7 @@ class Peer:
         stream.state = StreamState.HALF_CLOSED_LOCAL if end else StreamState.OPEN
         if not oneway:
             self._streams[stream_id] = stream
-        self._enqueue(Frame("open", stream=stream_id, payload=payload, headers=headers, end=end, oneway=oneway))
+        self._enqueue(frame)
         if oneway:
             stream._close_normally()
         return stream
@@ -449,9 +456,23 @@ class Peer:
 
     # ------------------------------------------------------------------ the writer
 
-    def _enqueue(self, frame: Frame) -> None:
+    def _enqueue(self, frame: Frame | EncodedFrame) -> None:
         """Synchronous by contract: `open()` must not suspend between allocating and enqueuing."""
         self._writer.enqueue(frame)
+
+    def _prepare_frame(self, frame: Frame) -> EncodedFrame:
+        """Encode `frame` now; raise what would keep the writer from sending it (WSM-ERR-017).
+
+        The payload is kept only for the `on_frame` handlers registered now (WSM-OBS-003), and its
+        encoded length is counted only for the `on_exchange` handlers registered now (WSM-OBS-012).
+        """
+        return prepare_frame(
+            frame,
+            self._max_frame_bytes,
+            self._codec,
+            keep_payload=bool(self._frame_handlers),
+            count_payload=bool(self._exchange_handlers),
+        )
 
     def _enqueue_reset(self, stream_id: int, code: ResetCode, reason: str | None) -> None:
         """Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`)."""
@@ -461,14 +482,14 @@ class Peer:
     async def _write_loop(self) -> None:
         while True:
             try:
-                frame = await self._writer.next_frame()
+                prepared = await self._writer.next_message()
             except LaneEncodingError as failure:
                 await self._fail_lane(failure)
                 continue
-            if frame is None:
+            if prepared is None:
                 return
+            frame, encoded, payload_bytes = prepared
             try:
-                encoded = self._codec.encode(frame)
                 self._report_frame("tx", frame, encoded)
                 if self._codec.binary:
                     await self._socket.send_bytes(encoded)  # type: ignore[arg-type]
@@ -477,7 +498,7 @@ class Peer:
                 # Exchange bookkeeping only while a handler is registered or an exchange waits.
                 recording = frame.stream is not None and bool(self._exchange_handlers or self._pending_exchanges)
                 if recording:
-                    self._count_written(frame)
+                    self._count_written(frame, payload_bytes)
                 # Fragment n+1 is sliced after fragment n has reached the socket (WSM-FRG-018).
                 self._writer.advance(frame.stream if frame.stream is not None else CONNECTION_LANE)
                 if recording:
@@ -567,6 +588,13 @@ class Peer:
                     return
                 try:
                     frame = self._codec.decode(message)
+                except UndecodableValue as exc:
+                    # The envelope names the stream; only that stream is reset (WSM-CDC-031, WSM-STM-024).
+                    self._report_frame("rx", exc.frame, message)
+                    await self._refuse_frame(
+                        exc.frame, ResetCode.PROTOCOL_ERROR, f"undecodable message: {exc}", f"undecodable value: {exc}"
+                    )
+                    continue
                 except ProtocolError as exc:
                     await self._fail_connection(f"undecodable message: {exc}")
                     return
@@ -604,9 +632,23 @@ class Peer:
         size = encoded_length(message)
         if size <= self._max_frame_bytes:
             return True
+        await self._refuse_frame(
+            frame,
+            ResetCode.PAYLOAD_TOO_LARGE,
+            f"a connection-level frame of {size} bytes exceeds the cap",
+            f"an encoded message of {size} bytes exceeds this receiver's cap (WSM-FRG-031)",
+        )
+        return False
+
+    async def _refuse_frame(self, frame: Frame, code: ResetCode, connection_reason: str, reason: str) -> None:
+        """Answer a frame this peer does not process: reset its stream, or end a connection-level one.
+
+        An `open` is admitted first, so its id counts toward the high-water mark; a `data` or `reset`
+        without a live stream is classified by that mark (WSM-STM-002/003).
+        """
         if frame.stream is None:
-            await self._fail_connection(f"a connection-level frame of {size} bytes exceeds the cap")
-            return False
+            await self._fail_connection(connection_reason)
+            return
 
         stream = self._streams.get(frame.stream)
         continues_open = stream is not None and stream._opening and frame.fragment is not None
@@ -614,27 +656,15 @@ class Peer:
             # The id of an over-cap `open` is validated and counts toward the high-water mark, so a later
             # `data` or `reset` on it is ignored (WSM-STM-002) and is not above the mark (WSM-STM-003).
             if not await self._admit_remote_open(frame.stream):
-                return False
+                return
         elif stream is None and frame.type in ("data", "reset"):
             # No live stream to reset: the id is classified by the high-water mark (WSM-STM-002/003).
             await self._on_stream_frame(frame)
-            return False
+            return
         if stream is not None:
-            await self._reset_stream(
-                stream,
-                ResetCode.PAYLOAD_TOO_LARGE,
-                f"an encoded message of {size} bytes exceeds this receiver's cap (WSM-FRG-031)",
-            )
+            await self._reset_stream(stream, code, reason)
         else:
-            self._enqueue(
-                Frame(
-                    "reset",
-                    stream=frame.stream,
-                    code=int(ResetCode.PAYLOAD_TOO_LARGE),
-                    reason=f"an encoded message of {size} bytes exceeds this receiver's cap",
-                )
-            )
-        return False
+            self._enqueue(Frame("reset", stream=frame.stream, code=int(code), reason=reason))
 
     async def _dispatch(self, frame: Frame) -> bool:
         """Route one decoded frame. Returns False when the connection must end."""
@@ -964,15 +994,17 @@ class Peer:
             logger.exception("muxws conn=%s error_serializer raised; sending the reset without a payload", self.id)
             payload = None
         if stream.state is not StreamState.CLOSED:
-            self._enqueue(
-                Frame(
-                    "reset",
-                    stream=stream.id,
-                    code=int(ResetCode.APPLICATION_ERROR),
-                    reason=str(exc),
-                    payload=payload if payload is not None else ABSENT,
-                )
-            )
+            reset = Frame("reset", stream=stream.id, code=int(ResetCode.APPLICATION_ERROR), reason=str(exc))
+            if payload is None:
+                self._enqueue(reset)
+            else:
+                try:
+                    self._enqueue(self._prepare_frame(replace(reset, payload=payload)))
+                except Exception:  # noqa: BLE001
+                    # The reset is sent without the payload the writer could not send (WSM-ERR-017).
+                    logger.exception("muxws conn=%s cannot send the error payload; resetting without it", self.id)
+                    payload = None
+                    self._enqueue(reset)
         stream._fail(RemoteError(str(exc), stream_id=stream.id, payload=payload), notify_remote=False)
 
     # ------------------------------------------------------------------ inbound stream frames
@@ -1344,16 +1376,20 @@ class Peer:
             stream, record = pending
         return record.side(stream.local)  # type: ignore[union-attr]
 
-    def _count_written(self, frame: Frame) -> None:
-        """Add the payload bytes of a written `open` or `data` frame to its stream's record."""
+    def _count_written(self, frame: Frame, payload_bytes: int | None) -> None:
+        """Add the payload bytes of a written `open` or `data` frame to its stream's record.
+
+        `payload_bytes` is the writer's count from the frame's encoding (`encode_fragments`); without
+        one, the frame's payload is measured.
+        """
         if frame.type not in ("open", "data"):
             return
         side = self._recording_side(frame.stream)  # type: ignore[arg-type]
         if side is not None:
-            side.size += self._payload_bytes(frame)
+            side.size += payload_bytes if payload_bytes is not None else self._payload_bytes(frame)
 
     def _payload_bytes(self, frame: Frame) -> int:
-        """Payload bytes of an `open` or `data` frame (WSM-OBS-012).
+        """Payload bytes of a received `open` or `data` frame (WSM-OBS-012).
 
         A fragment's own length; a whole payload, which fits in one frame, encoded again with
         `encode_payload`. A payload `encode_payload` cannot encode counts 0: counting never fails the

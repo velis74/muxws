@@ -3,7 +3,15 @@ import corpus from '../conformance/frames/v1-frames.json';
 
 import { type Codec, JsonCodec } from './codec';
 import { ProtocolError } from './errors';
-import { Assembler, MAX_FRAME_BYTES, boundaryWithin, encodedLength, splitFrame } from './fragment';
+import {
+  Assembler,
+  MAX_FRAME_BYTES,
+  boundaryWithin,
+  encodeFragments,
+  encodedLength,
+  prepareFrame,
+  splitFrame,
+} from './fragment';
 import { ABSENT, type Frame, fromMapping, toMapping } from './frames';
 
 const codec = new JsonCodec();
@@ -566,5 +574,32 @@ describe('sequence termination', () => {
     const parts = splitFrame(frame, 256, codec);
     const rejoined = parts.map((part) => part.fragment as string).join('');
     expect(codec.decodePayload(rejoined)).toEqual(frame.payload);
+  });
+});
+
+describe('an envelope that depends on the payload', () => {
+  /** JSON with the message's length in front. */
+  class LengthPrefixCodec extends JsonCodec {
+    encode(frame: Frame): string {
+      const body = super.encode(frame) as string;
+      return `${body.length}|${body}`;
+    }
+
+    decode(message: string | ArrayBuffer): Frame {
+      return super.decode((message as string).slice((message as string).indexOf('|') + 1));
+    }
+  }
+
+  it('counts and fragments the payload alone', () => {
+    const prefixed = new LengthPrefixCodec();
+    const payload = { t: 'abc'.repeat(100) };
+
+    const whole = prepareFrame({ type: 'open', stream: 1, payload, end: true }, MAX_FRAME_BYTES, prefixed, false, true);
+    const fragmented = prepareFrame({ type: 'open', stream: 1, payload, end: true }, 128, prefixed);
+    const parts = [...encodeFragments(fragmented, 128, prefixed)].map(([part]) => part);
+
+    expect(whole.payloadBytes).toBe(encodedLength(prefixed.encodePayload(payload)));
+    expect(parts.length).toBeGreaterThan(1);
+    expect(reassemble(parts, prefixed)).toEqual(payload);
   });
 });

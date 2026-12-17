@@ -19,7 +19,7 @@ from collections import deque
 from collections.abc import Iterator
 
 from muxws.codecs import Codec
-from muxws.fragment import iter_fragments, MAX_FRAME_BYTES
+from muxws.fragment import encode_fragments, EncodedFrame, MAX_FRAME_BYTES
 from muxws.frames import Frame
 
 #: The lane for connection-level frames (`ping`, `pong`, `goaway`), which have no stream. It takes
@@ -57,11 +57,12 @@ class StreamQueue:
 
     def __init__(self, stream_id: int) -> None:
         self.stream_id = stream_id
-        self._waiting: deque[Frame] = deque()
-        #: The fragment already sliced and not yet handed to the socket; at most one (WSM-FRG-018).
-        self._prepared: Frame | None = None
+        self._waiting: deque[Frame | EncodedFrame] = deque()
+        #: The fragment already sliced and encoded and not yet handed to the socket; at most one
+        #: (WSM-FRG-018).
+        self._prepared: tuple[Frame, str | bytes, int | None] | None = None
         #: The lazy remainder of the payload in flight, if this stream is mid-fragmentation.
-        self._fragments: Iterator[Frame] | None = None
+        self._fragments: Iterator[tuple[Frame, str | bytes, int | None]] | None = None
         #: Set when the last `prepare` raised while slicing the first fragment of an `open`.
         self.failed_unsent_open = False
 
@@ -78,7 +79,7 @@ class StreamQueue:
         """The number of prepared fragments, 0 or 1 (WSM-FRG-018)."""
         return 1 if self._prepared is not None else 0
 
-    def put(self, frame: Frame) -> None:
+    def put(self, frame: Frame | EncodedFrame) -> None:
         self._waiting.append(frame)
 
     def prepare(self, cap: int, codec: Codec) -> None:
@@ -99,18 +100,18 @@ class StreamQueue:
 
         if not self._waiting:
             return
-        frame = self._waiting.popleft()
-        self._fragments = iter_fragments(frame, cap, codec)
+        item = self._waiting.popleft()
+        self._fragments = encode_fragments(item, cap, codec)
         try:
             self._prepared = next(self._fragments, None)
         except Exception:
-            self.failed_unsent_open = frame.type == "open"
+            self.failed_unsent_open = _frame_of(item).type == "open"
             raise
 
-    def take(self) -> Frame | None:
-        """Hand over the prepared fragment. The next one is not sliced until `prepare` is called."""
-        frame, self._prepared = self._prepared, None
-        return frame
+    def take(self) -> tuple[Frame, str | bytes, int | None] | None:
+        """Hand over the prepared fragment, its encoding and its payload bytes. `prepare` slices the next one."""
+        prepared, self._prepared = self._prepared, None
+        return prepared
 
     def discard(self) -> None:
         self._waiting.clear()
@@ -120,7 +121,12 @@ class StreamQueue:
     def discard_except_unsent_open(self) -> None:
         """Drop every unsent frame except an `open` of which no fragment has been sliced."""
         unsent_open = None
-        if self._prepared is None and self._fragments is None and self._waiting and self._waiting[0].type == "open":
+        if (
+            self._prepared is None
+            and self._fragments is None
+            and self._waiting
+            and _frame_of(self._waiting[0]).type == "open"
+        ):
             unsent_open = self._waiting.popleft()
         self.discard()
         if unsent_open is not None:
@@ -163,9 +169,13 @@ class Writer:
         queue = self._queues.get(stream_id)
         return queue.prepared_depth if queue else 0
 
-    def enqueue(self, frame: Frame) -> None:
-        """Synchronous by contract: `open()` must not suspend between allocating and enqueuing."""
-        lane = frame.stream if frame.stream is not None else CONNECTION_LANE
+    def enqueue(self, frame: Frame | EncodedFrame) -> None:
+        """Synchronous by contract: `open()` must not suspend between allocating and enqueuing.
+
+        An `EncodedFrame` is sent from its encoding, without encoding the frame again.
+        """
+        stream = _frame_of(frame).stream
+        lane = stream if stream is not None else CONNECTION_LANE
         queue = self._queues.get(lane)
         if queue is None:
             queue = StreamQueue(lane)
@@ -180,12 +190,20 @@ class Writer:
 
         Returns None once `stop()` has been called.
         """
+        prepared = await self.next_message()
+        return prepared[0] if prepared is not None else None
+
+    async def next_message(self) -> tuple[Frame, str | bytes, int | None] | None:
+        """The next frame to put on the wire, its encoded message and its payload bytes; as `next_frame`.
+
+        The payload bytes are those of `encode_fragments`.
+        """
         while True:
             if self._stopped:
                 return None
-            frame = self._rotate()
-            if frame is not None:
-                return frame
+            prepared = self._rotate()
+            if prepared is not None:
+                return prepared
             self._wake.clear()
             if not any(queue.has_work for queue in self._queues.values()):
                 # The caller asks for the next frame only after the previous one reached the socket,
@@ -195,7 +213,7 @@ class Writer:
             if self._stopped:
                 return None
 
-    def _rotate(self) -> Frame | None:
+    def _rotate(self) -> tuple[Frame, str | bytes, int | None] | None:
         """One full turn of the rotation, at most.
 
         Every lane is polled once before any lane is polled twice, so a stream sending a large payload
@@ -209,9 +227,9 @@ class Writer:
                 continue
 
             self._prepare(lane, queue)
-            frame = queue.take()
-            if frame is not None:
-                return frame
+            prepared = queue.take()
+            if prepared is not None:
+                return prepared
 
             if not queue.has_work:
                 self._retire(lane)
@@ -288,3 +306,7 @@ class Writer:
         self._order.clear()
         self._idle.set()
         self._wake.set()
+
+
+def _frame_of(item: Frame | EncodedFrame) -> Frame:
+    return item.frame if isinstance(item, EncodedFrame) else item

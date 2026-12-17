@@ -303,6 +303,32 @@ async def test_bytes_of_a_fragmented_payload_are_its_encoded_size_on_both_peers(
     assert client_side.response.bytes == server_side.response.bytes == 100_011 + 11
 
 
+@pytest.mark.parametrize(
+    ("codec", "length", "payload_bytes"),
+    [
+        ("json", 10, 21),
+        ("json", 100_000, 100_011),
+        pytest.param("msgpack", 10, 17, marks=pytest.mark.skipif(not HAS_MSGPACK, reason="no msgpack extra")),
+        pytest.param("msgpack", 100_000, 100_011, marks=pytest.mark.skipif(not HAS_MSGPACK, reason="no msgpack extra")),
+    ],
+)
+async def test_bytes_of_a_sent_payload_are_those_the_call_encoded(make_link, codec, length, payload_bytes):
+    on_client, on_server = Recorder(), Recorder()
+    link = await make_link(server=recording(unary_handler, on_server), client=recording(None, on_client), codec=codec)
+    # An `on_frame` handler keeps the payload object on the queued frame (WSM-OBS-003).
+    link.client.on_frame(lambda *_: None)
+    payload = {"text": "y" * length}
+
+    stream = link.client.open(payload, end=True)
+    # Changed before the writer sends the `open`; the frame carries the payload as it was at the call.
+    payload["text"] = "z"
+    await stream.result()
+    [client_side] = await on_client.wait()
+    [server_side] = await on_server.wait()
+
+    assert client_side.request.bytes == server_side.request.bytes == payload_bytes
+
+
 async def test_bytes_count_written_frames_only_and_a_payload_a_reset_drops_counts_none(make_link):
     on_client = Recorder()
 

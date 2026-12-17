@@ -119,8 +119,7 @@ class Stream:
         self._raise_if_not_sendable()
         if self.state is StreamState.HALF_CLOSED_LOCAL:
             raise StreamClosed(f"stream {self.id} already sent end; it cannot send again")
-        leading = self._leading_headers(headers)
-        self._peer._enqueue(Frame("data", stream=self.id, payload=payload, headers=leading, end=end))
+        self._enqueue_data(payload, headers, None, end=end)
         if self._exchange is not None:
             self._exchange.side(self.local).add(payload)
         if end:
@@ -136,7 +135,7 @@ class Stream:
         self._raise_if_not_sendable()
         if self.state is StreamState.HALF_CLOSED_LOCAL:
             raise StreamClosed(f"stream {self.id} already sent end; it cannot send headers after it")
-        self._peer._enqueue(Frame("data", stream=self.id, headers=self._leading_headers(headers)))
+        self._enqueue_data(ABSENT, headers, None, end=False)
 
     async def end(
         self,
@@ -149,10 +148,7 @@ class Stream:
         self._raise_if_not_sendable()
         if self.state is StreamState.HALF_CLOSED_LOCAL:
             raise StreamClosed(f"stream {self.id} already sent end; it cannot end twice")
-        leading = self._leading_headers(headers)
-        self._peer._enqueue(
-            Frame("data", stream=self.id, payload=payload, headers=leading, end=True, trailers=trailers)
-        )
+        self._enqueue_data(payload, headers, trailers, end=True)
         if self._exchange is not None:
             side = self._exchange.side(self.local)
             if payload is not ABSENT:
@@ -170,13 +166,25 @@ class Stream:
         """`send` plus `end`: sends a last payload and ends this side."""
         await self.end(payload, trailers=trailers, headers=headers)
 
-    def _leading_headers(self, headers: dict[str, Any] | None) -> dict[str, Any] | None:
-        """WSM-FRM-016, sending side: headers may appear only on this side's first frame on the stream.
+    def _enqueue_data(
+        self, payload: Any, headers: dict[str, Any] | None, trailers: dict[str, Any] | None, *, end: bool
+    ) -> None:
+        """Encode and enqueue this side's next `data` frame (WSM-FRM-016, WSM-ERR-017).
 
-        Called for every frame this side sends, with or without headers, because the rule concerns
-        which frame is first. Headers passed after the first frame raise `ProtocolError` rather than
-        being dropped (WSM-API-024).
+        On this side's answer the reply interceptors run first, on the headers that are sent, and the
+        frame is encoded with their result. An interceptor or encoding that raises leaves the stream
+        able to send its first frame (WSM-API-028); nothing is enqueued and no header state changes.
         """
+        self._check_leading(headers)
+        if not self._sent_a_frame and not self.local:
+            headers = self._peer._intercepted_reply_headers(headers, self)
+        frame = Frame("data", stream=self.id, payload=payload, headers=headers, end=end, trailers=trailers)
+        encoded = self._peer._prepare_frame(frame)
+        self._commit_leading(headers)
+        self._peer._enqueue(encoded)
+
+    def _check_leading(self, headers: dict[str, Any] | None) -> None:
+        """Raise `ProtocolError` for headers on a frame that is not this side's first (WSM-FRM-016)."""
         if headers is not None and self._sent_a_frame:
             raise ProtocolError(
                 f"stream {self.id} was opened by this peer, so its first frame was the open; "
@@ -184,16 +192,15 @@ class Stream:
                 if self.local
                 else f"stream {self.id} has already sent its first frame; headers ride that one or none (WSM-FRM-016)"
             )
-        if not self._sent_a_frame and not self.local:
-            # Runs before the first frame is marked as sent, so an interceptor that raises leaves the
-            # stream able to send it (WSM-API-028).
-            headers = self._peer._intercepted_reply_headers(headers, self)
+
+    def _commit_leading(self, headers: dict[str, Any] | None) -> None:
+        """Record that this side's frame carrying `headers` is enqueued."""
+        first = not self._sent_a_frame
         self._sent_a_frame = True
         # This peer is answering, so the headers it sends are its `reply_headers`, as they are on the
         # opener's side.
-        if not self.local:
+        if first and not self.local:
             self._accept_reply_headers(headers)
-        return headers
 
     def _raise_if_not_sendable(self) -> None:
         """Raise the stream's reset, or `StreamClosed` after a normal close (WSM-ERR-009).

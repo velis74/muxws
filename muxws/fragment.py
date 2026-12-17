@@ -5,7 +5,10 @@ Nothing here touches a socket; the splitter is a pure function of its arguments 
 
 from __future__ import annotations
 
+import copy
+
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any, Final
 
 from muxws.codecs import Codec
@@ -177,25 +180,190 @@ def iter_fragments(frame: Frame, cap: int = MAX_FRAME_BYTES, codec: Codec | None
     Raises `ProtocolError` when no codec is given, when `cap` is below 2, when a frame over the cap
     has no payload, or when the cap cannot hold an envelope plus one unit of payload (WSM-FRG-034).
     """
+    for fragment, _message, _payload_bytes in encode_fragments(frame, cap, codec):
+        yield fragment
+
+
+class EncodedFrame:
+    """A frame encoded by the call that sends it (`prepare_frame`).
+
+    `message` is the encoded frame when it fits under the cap; otherwise `payload` is the encoded
+    payload the fragments are sliced from. `frame` carries the payload only when `prepare_frame` was
+    asked to keep it; the writer needs the other fields only. `payload_bytes` is the length of the
+    payload's encoding inside `message`, when `prepare_frame` was asked to count it.
+    """
+
+    __slots__ = ("frame", "message", "payload", "payload_bytes")
+
+    def __init__(
+        self,
+        frame: Frame,
+        message: str | bytes | None,
+        payload: str | bytes | None,
+        payload_bytes: int | None = None,
+    ) -> None:
+        self.frame = frame
+        self.message = message
+        self.payload = payload
+        self.payload_bytes = payload_bytes
+
+
+def prepare_frame(
+    frame: Frame, cap: int, codec: Codec, *, keep_payload: bool = False, count_payload: bool = False
+) -> EncodedFrame:
+    """Encode `frame` now, and check that the fragmenter can send it (WSM-ERR-017).
+
+    `frame` is built for this call and no one else holds it: unless `keep_payload`, its payload is
+    removed once it is encoded. With `count_payload`, a frame that fits under the cap carries the
+    length of its payload's encoding (`EncodedFrame.payload_bytes`).
+
+    The payload is encoded once: a frame over the cap is sliced from the payload's bytes inside the
+    frame's encoding. Raises the codec's error for a value it cannot encode, and `ProtocolError` for a
+    frame over the cap that has no payload, or whose headers or trailers do not fit in one fragment
+    (WSM-FRG-020/021). A frame over the cap keeps copies of its headers and trailers, so its fragments
+    carry them as they were at this call.
+    """
+    message = codec.encode(frame)
+    size = encoded_length(message)
+    if size <= cap:
+        payload_bytes = None
+        if count_payload and frame.payload is not ABSENT:
+            payload_bytes = _payload_length_in(message, size, frame, codec)
+        if not keep_payload and frame.payload is not ABSENT:
+            # `frame` belongs to the call that sends it; `replace()` would cost a frame's construction.
+            object.__setattr__(frame, "payload", ABSENT)
+        return EncodedFrame(frame, message, None, payload_bytes)
+    if frame.payload is ABSENT:
+        raise _headers_error(frame, cap)
+    payload = _payload_in(message, frame, codec)
+    frame = replace(frame, payload=ABSENT, headers=copy.deepcopy(frame.headers), trailers=copy.deepcopy(frame.trailers))
+    del message
+    text = isinstance(payload, str)
+    data = payload.encode("utf-8") if text else payload
+    total = len(data)
+    if total <= cap:
+        whole = _fragment_frame(frame, _chunk(data, 0, total, text=text), first=True, last=True)
+        if encoded_length(codec.encode(whole)) <= cap:
+            return EncodedFrame(frame, None, payload)
+    if total:
+        first = _fragment_frame(
+            frame, _chunk(data, 0, _next_boundary(data, 0, text=text), text=text), first=True, last=False
+        )
+        if encoded_length(codec.encode(first)) > cap:
+            raise _headers_error(frame, cap)
+    closing = _fragment_frame(frame, _chunk(data, total, total, text=text), first=False, last=True)
+    if encoded_length(codec.encode(closing)) > cap:
+        raise _closing_floor_error(cap)
+    return EncodedFrame(frame, None, payload)
+
+
+def _payload_in(message: str | bytes, frame: Frame, codec: Codec) -> str | bytes:
+    """The encoded payload inside `message`, the encoding of `frame`.
+
+    A codec writes `encode_payload`'s output in a frame's payload position (`Codec.encode_payload`).
+    The frame is encoded with two stand-in payloads whose encodings differ in their first and last
+    unit; the envelope around the payload is what the two encodings share at both ends. A codec whose
+    output does not match that has its payload encoded again.
+    """
+    span = _payload_span(message, frame, codec)
+    if span is None:
+        return codec.encode_payload(frame.payload)
+    head, tail = span
+    return message[head : len(message) - tail]
+
+
+def _payload_length_in(message: str | bytes, size: int, frame: Frame, codec: Codec) -> int:
+    """`encoded_length` of `_payload_in(message, frame, codec)`, without copying the payload; `size` is `message`'s."""
+    span = _payload_span(message, frame, codec)
+    if span is None:
+        return encoded_length(codec.encode_payload(frame.payload))
+    head, tail = span
+    if isinstance(message, bytes):
+        return size - head - tail
+    return size - encoded_length(message[:head]) - encoded_length(message[len(message) - tail :])
+
+
+def _payload_span(message: str | bytes, frame: Frame, codec: Codec) -> tuple[int, int] | None:
+    """The envelope's length before and after the payload in `message`; None when the codec does not match.
+
+    The span must cut each stand-in's own `encode_payload` output out of its encoding: an envelope
+    that depends on the payload (a length prefix) is not located this way.
+    """
+    left = codec.encode(replace(frame, payload=None))
+    right = codec.encode(replace(frame, payload=0))
+    head = _common_prefix(left, right)
+    tail = _common_suffix(left, right)
+    if (
+        head + tail < len(left)
+        and head + tail <= len(message)
+        and message[:head] == left[:head]
+        and message[len(message) - tail :] == left[len(left) - tail :]
+        and left[head : len(left) - tail] == codec.encode_payload(None)
+        and right[head : len(right) - tail] == codec.encode_payload(0)
+    ):
+        return head, tail
+    return None
+
+
+def _common_prefix(left: str | bytes, right: str | bytes) -> int:
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[index] == right[index]:
+        index += 1
+    return index
+
+
+def _common_suffix(left: str | bytes, right: str | bytes) -> int:
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[-1 - index] == right[-1 - index]:
+        index += 1
+    return index
+
+
+def _headers_error(frame: Frame, cap: int) -> ProtocolError:
+    """WSM-FRG-021: the headers do not fit in one fragment, and headers are never fragmented."""
+    return ProtocolError(
+        f"frame {frame.type!r} exceeds the {cap}-byte cap and its headers do not fit in one fragment; "
+        f"headers are never fragmented (WSM-FRG-021)"
+    )
+
+
+def encode_fragments(
+    item: Frame | EncodedFrame, cap: int = MAX_FRAME_BYTES, codec: Codec | None = None
+) -> Iterator[tuple[Frame, str | bytes, int | None]]:
+    """`iter_fragments` with each frame's encoded message: what the writer puts on the socket.
+
+    An `EncodedFrame` is not encoded again: its message is yielded as it is, or its encoded payload is
+    sliced. The third item is the length of the payload's encoding in the message: a fragment's
+    length, an `EncodedFrame`'s `payload_bytes`, otherwise None.
+    """
     if codec is None:
         raise ProtocolError("split_frame requires a codec: fragment boundaries are defined over its output")
     if cap < 2:
         raise ProtocolError(f"a frame cap of {cap} bytes is too small to hold any frame (WSM-FRG-034)")
 
-    if encoded_length(codec.encode(frame)) <= cap:
-        yield frame
-        return
+    if isinstance(item, EncodedFrame):
+        frame, message, encoded, payload_bytes = item.frame, item.message, item.payload, item.payload_bytes
+    else:
+        frame, message, encoded, payload_bytes = item, None, None, None
 
-    if frame.payload is ABSENT:
-        raise ProtocolError(
-            f"frame {frame.type!r} exceeds the {cap}-byte cap but carries no payload to fragment; "
-            f"headers are never fragmented (WSM-FRG-021)"
-        )
+    if encoded is None:
+        if message is None:
+            message = codec.encode(frame)
+        if encoded_length(message) <= cap:
+            yield frame, message, payload_bytes
+            return
+        if frame.payload is ABSENT:
+            raise ProtocolError(
+                f"frame {frame.type!r} exceeds the {cap}-byte cap but carries no payload to fragment; "
+                f"headers are never fragmented (WSM-FRG-021)"
+            )
+        encoded = codec.encode_payload(frame.payload)
 
     # Encoded to UTF-8 once, then sliced as bytes: every offset below is a byte offset and every
     # budget a byte budget, so the loop measures the quantity it is budgeting for directly. A text
     # payload goes back into the frame as `str`, which is what `_chunk` decodes each slice for.
-    encoded = codec.encode_payload(frame.payload)
     text = isinstance(encoded, str)
     data = encoded.encode("utf-8") if text else encoded
 
@@ -209,8 +377,9 @@ def iter_fragments(frame: Frame, cap: int = MAX_FRAME_BYTES, codec: Codec | None
         # MUST end with `more: false`, even when empty. A remainder already over the cap is not encoded.
         if total - position <= cap:
             tail = _fragment_frame(frame, _chunk(data, position, total, text=text), first=emitted == 0, last=True)
-            if encoded_length(codec.encode(tail)) <= cap:
-                yield tail
+            message = codec.encode(tail)
+            if encoded_length(message) <= cap:
+                yield tail, message, total - position
                 return
 
         if position >= total:
@@ -224,9 +393,10 @@ def iter_fragments(frame: Frame, cap: int = MAX_FRAME_BYTES, codec: Codec | None
             end = _next_boundary(data, position, text=text)
         count = end - position
         candidate = _fragment_frame(frame, _chunk(data, position, end, text=text), first=emitted == 0, last=False)
+        message = codec.encode(candidate)
 
         # Measure the encoded fragment and re-split if it exceeds the cap (WSM-FRG-014).
-        if encoded_length(codec.encode(candidate)) > cap:
+        if encoded_length(message) > cap:
             count = _largest_fitting_count(
                 frame, data, position, count, text=text, first=emitted == 0, cap=cap, codec=codec
             )
@@ -235,8 +405,9 @@ def iter_fragments(frame: Frame, cap: int = MAX_FRAME_BYTES, codec: Codec | None
             candidate = _fragment_frame(
                 frame, _chunk(data, position, position + count, text=text), first=emitted == 0, last=False
             )
+            message = codec.encode(candidate)
 
-        yield candidate
+        yield candidate, message, count
         emitted += 1
         position += count
 

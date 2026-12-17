@@ -200,6 +200,117 @@ describe('bytes under a binary codec', () => {
   });
 });
 
+// --------------------------------------------------------------------------- Map and Set
+
+describe('Map and Set under the msgpack codec', () => {
+  it('encodes a Map with every entry, keys keeping their type - WSM-CDC-030', () => {
+    const encoded = codec.encodePayload(
+      new Map<unknown, unknown>([
+        ['a', 1],
+        [2, 'x'],
+      ]),
+    );
+    // fixmap of 2: fixstr "a" -> 1, then positive fixint 2 (not the string "2") -> fixstr "x".
+    expect(bytesOf(encoded)).toEqual([0x82, 0xa1, 0x61, 0x01, 0x02, 0xa1, 0x78]);
+    expect(codec.decodePayload(encoded)).toEqual({ a: 1, '2': 'x' });
+  });
+
+  it('round-trips a Map nested in a payload, in headers and holding bytes', () => {
+    const inner = new Map<unknown, unknown>([
+      ['blob', new Uint8Array([5, 6]).buffer],
+      ['n', null],
+    ]);
+    const frame: Frame = {
+      type: 'open',
+      stream: 1,
+      headers: { meta: new Map([['k', 'v']]) },
+      payload: { rows: [1, inner], plain: { x: [true] } },
+    };
+    const decoded = codec.decode(codec.encode(frame));
+    expect(decoded.headers).toEqual({ meta: { k: 'v' } });
+    const payload = decoded.payload as { rows: [number, { blob: ArrayBuffer; n: null }]; plain: unknown };
+    expect(payload.rows[0]).toBe(1);
+    expect(bytesOf(payload.rows[1].blob)).toEqual([5, 6]);
+    expect(payload.rows[1].n).toBeNull();
+    expect(payload.plain).toEqual({ x: [true] });
+  });
+
+  it('keeps every entry of a Map and an array past the short header sizes', () => {
+    const big = new Map([...new Array(70000)].map((_, index) => [index, index % 3] as [number, number]));
+    const wide = [...new Array(20)].map((_, index) => (index === 19 ? new Map([['last', index]]) : index));
+    const decoded = codec.decodePayload(codec.encodePayload({ big, wide })) as {
+      big: Record<string, number>;
+      wide: unknown[];
+    };
+    expect(Object.keys(decoded.big)).toHaveLength(70000);
+    expect(decoded.big['69999']).toBe(69999 % 3);
+    expect(decoded.wide).toHaveLength(20);
+    expect(decoded.wide[19]).toEqual({ last: 19 });
+  });
+
+  it('applies the encoder nesting limit through a Map, as to the same nesting without one', () => {
+    /** `levels` containers, a Map at every `mapEvery`-th level, around a number. */
+    const nested = (levels: number, mapEvery: number): unknown => {
+      let value: unknown = 0;
+      for (let level = levels; level > 0; level -= 1) {
+        value = level % mapEvery === 0 ? new Map([[1, value]]) : [value];
+      }
+      return value;
+    };
+    // The innermost number is at depth levels + 1; the encoder refuses a value deeper than 100.
+    expect(() => codec.encodePayload(nested(100, 101))).toThrow('Too deep objects in depth 101');
+    expect(() => codec.encodePayload(nested(100, 7))).toThrow('Too deep objects in depth 101');
+    expect(() => codec.encodePayload(nested(100, 1))).toThrow('Too deep objects in depth 101');
+    expect(codec.decodePayload(codec.encodePayload(nested(99, 7)))).toBeDefined();
+    expect(codec.decodePayload(codec.encodePayload(nested(99, 1)))).toBeDefined();
+  });
+
+  it('refuses a Set and a Map key that is not a string or a number', () => {
+    expect(() => codec.encodePayload(new Set([1]))).toThrow(TypeError);
+    expect(() => codec.encodePayload({ tags: [new Set(['a'])] })).toThrow(/WSM-CDC-030/);
+    expect(() => codec.encodePayload(new Map([[true, 1]]))).toThrow(/Map key of type boolean/);
+    expect(() => codec.encodePayload(new Map([[null, 1]]))).toThrow(/Map key of type null/);
+    expect(() => codec.encode({ type: 'data', stream: 1, payload: new Map([[{}, 1]]) })).toThrow(TypeError);
+  });
+});
+
+describe('Date under the codecs', () => {
+  /** `{"at": datetime(2026, 12, 16, 12, 0, 0, 123000, tzinfo=timezone.utc)}` as the Python codec writes it. */
+  const PYTHON_DATETIME_PAYLOAD = new Uint8Array([
+    0x81, 0xa2, 0x61, 0x74, 0xd7, 0xff, 0x1d, 0x53, 0x53, 0x00, 0x6b, 0x22, 0x7d, 0x40,
+  ]).buffer;
+  const at = new Date(Date.UTC(2026, 11, 16, 12, 0, 0, 123));
+
+  it('round-trips a Date as a Date, nested in objects, arrays and Maps - WSM-CDC-031', () => {
+    const decoded = codec.decodePayload(codec.encodePayload({ at, list: [at], map: new Map([[1, at]]) })) as {
+      at: unknown;
+      list: unknown[];
+      map: Record<string, unknown>;
+    };
+    expect(decoded.at).toBeInstanceOf(Date);
+    expect((decoded.at as Date).getTime()).toBe(at.getTime());
+    expect(decoded.list[0]).toEqual(at);
+    expect(decoded.map['1']).toEqual(at);
+  });
+
+  it('decodes a Python datetime as a Date - WSM-CDC-031', () => {
+    expect(codec.decodePayload(PYTHON_DATETIME_PAYLOAD)).toEqual({ at });
+  });
+
+  it('sends a Date as its ISO string under the json codec - WSM-CDC-031', () => {
+    const json = new JsonCodec();
+    expect(json.decodePayload(json.encodePayload({ at }))).toEqual({ at: '2026-12-16T12:00:00.123Z' });
+  });
+
+  it('throws TypeError for an invalid Date, in a payload and in headers; json sends null - WSM-CDC-031', () => {
+    const invalid = new Date(Number.NaN);
+    expect(() => codec.encodePayload({ list: [invalid] })).toThrow(TypeError);
+    expect(() => codec.encode({ type: 'data', stream: 1, payload: 1, headers: { at: invalid } })).toThrow(TypeError);
+    const json = new JsonCodec();
+    expect(json.decodePayload(json.encodePayload({ at: invalid }))).toEqual({ at: null });
+  });
+});
+
 // --------------------------------------------------------------------------- decode failures
 
 describe('what the msgpack codec refuses', () => {

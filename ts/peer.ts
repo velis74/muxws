@@ -18,13 +18,13 @@ import {
   StreamTimeout,
 } from './errors';
 import { checkMaxPayloads, type Exchange, type ExchangeOptions, ExchangeRecorder, limitExchange } from './exchange';
-import { encodedLength, MAX_FRAME_BYTES, splitFrame } from './fragment';
+import { type EncodedFrame, encodedLength, MAX_FRAME_BYTES, prepareFrame, splitFrame } from './fragment';
 import { ABSENT, type Absent, type Frame } from './frames';
 import { GoawayState, MAX_STREAM_ID, newNonce, PingRegistry } from './lifecycle';
 import { type CloseReason, type FrameDirection, logFrame, logger } from './observability';
 import { Stream, StreamState } from './stream';
 import type { SocketAdapter } from './transports';
-import { CONNECTION_LANE, LaneEncodingError, Writer } from './writer';
+import { CONNECTION_LANE, LaneEncodingError, type Prepared, Writer } from './writer';
 
 // `logger` is defined in `ts/observability.ts` and re-exported here for modules that import it from
 // this one.
@@ -639,7 +639,7 @@ export class Peer {
     });
   }
 
-  /** `(direction, frame, byteLength)`, before encode and after decode (WSM-OBS-003). */
+  /** `(direction, frame, byteLength)`, when the writer sends a frame and after decode (WSM-OBS-003). */
   onFrame(handler: (direction: 'tx' | 'rx', frame: Frame, byteLength: number) => void): void {
     this.frameHandlers.push(handler);
   }
@@ -778,6 +778,9 @@ export class Peer {
     const end = resolved.end === true || oneway;
 
     const streamId = this.nextId;
+    // Encoded before the id is allocated, so the codec's error is thrown here and the id stays free
+    // (WSM-ERR-017).
+    const frame = this.prepareFrame({ type: 'open', stream: streamId, payload, headers, end, oneway });
     this.nextId += 2;
     this.highestLocalOpen = streamId;
     const stream = new Stream<T>(this, streamId, { headers, payload, local: true });
@@ -790,7 +793,7 @@ export class Peer {
     }
     stream.state = end ? StreamState.HALF_CLOSED_LOCAL : StreamState.OPEN;
     if (!oneway) this.liveStreams.set(streamId, stream);
-    this.enqueue({ type: 'open', stream: streamId, payload, headers, end, oneway });
+    this.enqueue(frame);
     if (oneway) stream.closeSilently();
     if (this.exhausted()) this.beginExhaustionShutdown();
     return stream;
@@ -902,8 +905,23 @@ export class Peer {
   // ------------------------------------------------------------------ the writer
 
   /** @internal Queue `frame` for the writer. Synchronous, so `open()` does not suspend mid-allocation. */
-  enqueue(frame: Frame): void {
+  enqueue(frame: Frame | EncodedFrame): void {
     this.writer.enqueue(frame);
+  }
+
+  /**
+   * @internal Encode `frame` now; throw what would keep the writer from sending it (WSM-ERR-017). The
+   * payload is kept only for the `onFrame` handlers registered now (WSM-OBS-003), and its encoded length is
+   * counted only for the `onExchange` handlers registered now (WSM-OBS-012).
+   */
+  prepareFrame(frame: Frame): EncodedFrame {
+    return prepareFrame(
+      frame,
+      this.maxFrameBytes,
+      this.codec,
+      this.frameHandlers.length > 0,
+      this.exchangeHandlers.length > 0,
+    );
   }
 
   /** @internal Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014, `Writer.discard`). */
@@ -914,9 +932,9 @@ export class Peer {
 
   private async runWriter(): Promise<void> {
     for (;;) {
-      let frame: Frame | null;
+      let prepared: Prepared | null;
       try {
-        frame = await this.writer.nextFrame();
+        prepared = await this.writer.nextMessage();
       } catch (error) {
         if (error instanceof LaneEncodingError) {
           // A codec error inside the writer fails only that lane's stream; the write loop and the
@@ -926,10 +944,10 @@ export class Peer {
         }
         throw error;
       }
-      if (frame === null || this.writerStopped) return;
+      if (prepared === null || this.writerStopped) return;
+      const [frame, encoded, payloadBytes] = prepared;
 
       try {
-        const encoded = this.codec.encode(frame);
         this.reportFrame('tx', frame, encoded);
         if (this.codec.binary) {
           await this.socket.sendBytes(encoded as ArrayBuffer);
@@ -941,7 +959,7 @@ export class Peer {
           frame.stream !== null &&
           frame.stream !== undefined &&
           (this.exchangeHandlers.length > 0 || this.pendingExchanges.size > 0);
-        if (recording) this.countWritten(frame);
+        if (recording) this.countWritten(frame, payloadBytes);
         // Fragment n+1 is sliced only after fragment n has been passed to the socket (WSM-FRG-018).
         this.writer.advance(frame.stream ?? CONNECTION_LANE);
         if (recording) this.releaseExchange(frame.stream as number);
@@ -1509,13 +1527,19 @@ export class Peer {
     }
     const reason = errorMessage(error);
     if (stream.state !== StreamState.CLOSED) {
-      this.enqueue({
-        type: 'reset',
-        stream: stream.id,
-        code: ResetCode.APPLICATION_ERROR,
-        reason,
-        payload: payload === null ? ABSENT : payload,
-      });
+      const reset: Frame = { type: 'reset', stream: stream.id, code: ResetCode.APPLICATION_ERROR, reason };
+      if (payload === null) {
+        this.enqueue(reset);
+      } else {
+        try {
+          this.enqueue(this.prepareFrame({ ...reset, payload }));
+        } catch (encodeError) {
+          // The reset is sent without the payload the writer could not send (WSM-ERR-017).
+          logger.error(`muxws conn=${this.id} cannot send the error payload; resetting without it`, encodeError);
+          payload = null;
+          this.enqueue(reset);
+        }
+      }
     }
     stream.fail(new RemoteError(reason, { streamId: stream.id, payload }));
   }
@@ -1918,19 +1942,22 @@ export class Peer {
     }
   }
 
-  /** Add the payload bytes of a written `open` or `data` frame to its stream's record. */
-  private countWritten(frame: Frame): void {
+  /**
+   * Add the payload bytes of a written `open` or `data` frame to its stream's record. `payloadBytes` is the
+   * writer's count from the frame's encoding (`encodeFragments`); without one, the frame's payload is measured.
+   */
+  private countWritten(frame: Frame, payloadBytes: number | null): void {
     if (frame.type !== 'open' && frame.type !== 'data') return;
     const streamId = frame.stream as number;
     const live = this.liveStreams.get(streamId);
     const recorder = live?.recorder ?? this.pendingExchanges.get(streamId)?.recorder ?? null;
-    if (recorder !== null) recorder.local.bytes += this.payloadBytes(frame);
+    if (recorder !== null) recorder.local.bytes += payloadBytes ?? this.payloadBytes(frame);
   }
 
   /**
-   * Payload bytes of an `open` or `data` frame (WSM-OBS-012): a fragment's own length; a whole payload, which fits
-   * in one frame, encoded again with `encodePayload`. A payload `encodePayload` cannot encode counts 0: counting
-   * never fails the read or write loop.
+   * Payload bytes of a received `open` or `data` frame (WSM-OBS-012): a fragment's own length; a whole payload,
+   * which fits in one frame, encoded again with `encodePayload`. A payload `encodePayload` cannot encode counts 0:
+   * counting never fails the read or write loop.
    */
   private payloadBytes(frame: Frame): number {
     if (hasFragment(frame)) return encodedLength(frame.fragment as string | ArrayBuffer);

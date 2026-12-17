@@ -202,6 +202,10 @@ All raised synchronously. None is raised for the number of open streams.
 - whatever an open interceptor raises, unchanged (see [`intercept_open()`](#peer-intercept-open-python)).
 - `TypeError` — an open interceptor returned an awaitable, or the interceptors left a key that is
   not a `str`.
+- the codec's error for a payload or headers it cannot encode, and `ProtocolError` for headers that do
+  not fit in one frame (WSM-FRG-021). The `open` is encoded by this call, so no stream id is allocated,
+  nothing is sent, and a later change to `payload` or `headers` does not change what is sent
+  (WSM-ERR-017).
 
 ### Example
 
@@ -270,6 +274,10 @@ Throws, synchronously:
 - `ConnectionGoingAway` — a `goaway` has been received or sent, or the stream ids are exhausted.
 - whatever an open interceptor throws, unchanged (see [`interceptOpen()`](#peer-interceptopen-typescript)).
 - `TypeError` — an open interceptor returned a thenable, or the interceptors left a symbol key.
+- the codec's error for a payload or headers it cannot encode, and `ProtocolError` for headers that do
+  not fit in one frame (WSM-FRG-021). The `open` is encoded by this call, so no stream id is allocated,
+  nothing is sent, and a later change to `payload` or `headers` does not change what is sent
+  (WSM-ERR-017).
 
 ### Example
 
@@ -361,16 +369,19 @@ async def notify(self, payload: Any = None, *, headers: dict[str, Any] | None = 
 
 ### Return
 
-`None`. No stream handle is returned, because the remote answers nothing on the stream.
+`None`. No stream handle is returned, because the remote answers nothing on the stream. The `open`
+is encoded by this call, so a later change to `payload` or `headers` does not change what is sent.
 
 ### Raises
 
-The exceptions of `open()`, under the same conditions:
+The exceptions of `open()`, under the same conditions, and the codec's error:
 
 - `ConnectionLost` — `is_open` is false (see [`open()`](#peer-open-python)).
 - `ConnectionGoingAway` — a `goaway` has been received or sent, or the ids are exhausted.
 - whatever an open interceptor raises, and `TypeError` for an awaitable it returned or a non-`str`
   key it left (see [`intercept_open()`](#peer-intercept-open-python)).
+- the codec's error for a payload or headers it cannot encode, and `ProtocolError` for headers that do
+  not fit in one frame (WSM-FRG-021). No stream id is allocated and nothing is sent (WSM-ERR-017).
 
 ### Example
 
@@ -428,14 +439,17 @@ async notify(payload?: unknown, options?: { headers?: Record<string, unknown> })
 `Promise<void>`. No stream handle is returned: the stream is closed once the `open` is enqueued, and
 the remote sends nothing on it: no end, and no reset when its handler throws. A remote that does not
 accept the `open` (no handler, after its `goaway`, or at its concurrency limit) drops it without a
-frame and logs it.
+frame and logs it. The `open` is encoded by this call, so a later change to `payload` or `headers` does
+not change what is sent.
 
 ### Raises
 
 Rejects with the errors `open()` throws: `ConnectionLost`, `ConnectionGoingAway`, whatever an open
 interceptor throws, and `TypeError` for a thenable it returned or a symbol key it left (see
-[`interceptOpen()`](#peer-interceptopen-typescript)). `notify` is an `async` method, so these arrive
-as a **rejection**, not as a synchronous throw: `peer.notify(x).catch(...)` catches them, and a
+[`interceptOpen()`](#peer-interceptopen-typescript)), the codec's error for a payload or headers it
+cannot encode, and `ProtocolError` for headers that do not fit in one frame (WSM-FRG-021), with no
+stream id allocated and nothing sent (WSM-ERR-017). `notify` is an `async` method, so these arrive as
+a **rejection**, not as a synchronous throw: `peer.notify(x).catch(...)` catches them, and a
 `try`/`catch` around an un-awaited `peer.notify(x)` does not.
 
 ### Example
@@ -1023,8 +1037,9 @@ server.close();
 
 ## `peer.on_frame()` (Python)
 
-Register a frame observer. It is called for every frame in both directions: before encoding for an
-outgoing frame, after decoding for an incoming one.
+Register a frame observer. It is called for every frame in both directions: when the writer sends an
+outgoing frame, after decoding an incoming one. A frame an application call sends is encoded by that
+call; the observer sees its payload when it was registered before the call.
 
 The observer receives the logical frame, not the encoded bytes. muxws itself never logs payload
 **contents**; whether the observer logs `frame.payload` is up to the application.
@@ -1097,7 +1112,7 @@ onFrame(handler: (direction: 'tx' | 'rx', frame: Frame, byteLength: number) => v
 
 | Name | Type | Default | What it does |
 |---|---|---|---|
-| `handler` | `(direction: 'tx' \| 'rx', frame: Frame, byteLength: number) => void` | required | Called for every frame in both directions, before encode and after decode, with the encoded size in bytes. Isolated: an exception from it is logged and the connection stays open. |
+| `handler` | `(direction: 'tx' \| 'rx', frame: Frame, byteLength: number) => void` | required | Called for every frame in both directions, as in Python: when the writer sends it and after decoding, with the encoded size in bytes. Isolated: an exception from it is logged and the connection stays open. |
 
 ### Return
 
@@ -1509,6 +1524,10 @@ Registration raises nothing. During the call that sends the first frame:
 - `TypeError` — the interceptor returned an awaitable (a coroutine is closed first), or the
   interceptors left a key that is not a `str`.
 
+The interceptors run before the frame is encoded, and the frame carries the headers they leave. When
+the codec then cannot encode the frame, the call raises the codec's error after the interceptors have
+run; their result is not kept, and the next call runs them again (WSM-ERR-017).
+
 In the implicit end of a handler that returns without ending its stream, the failure is treated as a
 handler failure: the stream is reset with `APPLICATION_ERROR` and the error serializer's payload.
 
@@ -1586,6 +1605,9 @@ Registration throws nothing. During the call that sends the first frame:
 - whatever the interceptor throws, unchanged, as a rejection of that call. No later interceptor runs,
   nothing is sent, and the stream's first frame is still unsent.
 - `TypeError` — the interceptor returned a thenable, or the interceptors left a symbol key.
+
+As in Python, the interceptors run before the frame is encoded; a codec error rejects the call after
+they have run (WSM-ERR-017).
 
 In the implicit end of a handler that returns without ending its stream, the failure is treated as a
 handler failure: the stream is reset with `APPLICATION_ERROR`.

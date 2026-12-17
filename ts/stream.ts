@@ -23,7 +23,7 @@ import {
   StreamTimeout,
 } from './errors';
 import type { ExchangeParty, ExchangeRecorder } from './exchange';
-import { Assembler } from './fragment';
+import { Assembler, type EncodedFrame } from './fragment';
 import { ABSENT, type Frame } from './frames';
 
 /** The five states of §5.3, tracked per stream per peer. */
@@ -80,7 +80,7 @@ export interface StreamPeer {
   /** @internal Whether a socket exists, independent of whether the connection is established. See `Peer`. */
   readonly hasASocket: boolean;
   /** @internal Synchronous, so `open()` does not suspend between allocating a stream id and enqueuing. */
-  enqueue(frame: Frame): void;
+  enqueue(frame: Frame | EncodedFrame): void;
   /** @internal Enqueue a stream's `reset` in place of its queued frames (WSM-FRM-014). */
   enqueueReset(streamId: number, code: ResetCode, reason: string | null): void;
   /** @internal Drop a closed stream from the live map. */
@@ -97,6 +97,11 @@ export interface StreamPeer {
    * (WSM-API-028). Optional; without it the headers are sent unchanged.
    */
   replyHeadersFor?(headers: Record<string, unknown> | null, stream: Stream<any>): Record<string, unknown> | null;
+  /**
+   * @internal Encode a frame that ends this side, throwing what would keep the writer from sending it
+   * (WSM-ERR-017). Optional; without it the frame is encoded by the writer.
+   */
+  prepareFrame?(frame: Frame): EncodedFrame;
 }
 
 /** Sentinel pushed into the iteration queue to end a `for await` cleanly. */
@@ -340,8 +345,7 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
     if (this.state === StreamState.HALF_CLOSED_LOCAL) {
       throw new StreamClosed(`stream ${this.id} already sent end; it cannot send again`);
     }
-    const headers = this.leadingHeaders(options.headers);
-    this.peer.enqueue({ type: 'data', stream: this.id, payload, headers, end });
+    this.enqueueData(payload, options.headers, null, end);
     if (this.recorder !== null) {
       if (payload !== ABSENT && payload !== undefined) this.recorder.local.payload(payload);
       if (end) this.recorder.local.end(null);
@@ -361,7 +365,7 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
     if (this.state === StreamState.HALF_CLOSED_LOCAL) {
       throw new StreamClosed(`stream ${this.id} already sent end; it cannot send headers after it`);
     }
-    this.peer.enqueue({ type: 'data', stream: this.id, headers: this.leadingHeaders(headers) });
+    this.enqueueData(ABSENT, headers, null, false);
   }
 
   /** End this side of the stream, optionally with a last payload and trailers. */
@@ -371,15 +375,7 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
       throw new StreamClosed(`stream ${this.id} already sent end; it cannot end twice`);
     }
     const payload = options.payload === undefined ? ABSENT : options.payload;
-    const headers = this.leadingHeaders(options.headers);
-    this.peer.enqueue({
-      type: 'data',
-      stream: this.id,
-      payload,
-      headers,
-      end: true,
-      trailers: options.trailers ?? null,
-    });
+    this.enqueueData(payload, options.headers, options.trailers ?? null, true);
     if (this.recorder !== null) {
       if (payload !== ABSENT) this.recorder.local.payload(payload);
       this.recorder.local.end(options.trailers);
@@ -393,13 +389,31 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
   }
 
   /**
-   * The sending side of WSM-FRM-016: headers are allowed only on this side's first frame.
+   * Encode and enqueue this side's next `data` frame (WSM-FRM-016, WSM-ERR-017).
    *
-   * Called for every frame this side sends, with or without headers, so the first frame is
-   * recorded. Headers passed after the first frame raise `ProtocolError` instead of being dropped
-   * (WSM-API-024).
+   * On this side's answer the reply interceptors run first, on the headers that are sent, and the frame
+   * is encoded with their result. An interceptor or encoding that throws leaves the stream able to send
+   * its first frame (WSM-API-028); nothing is enqueued and no header state changes.
    */
-  private leadingHeaders(headers: Record<string, unknown> | undefined): Record<string, unknown> | null {
+  private enqueueData(
+    payload: unknown,
+    given: Record<string, unknown> | undefined,
+    trailers: Record<string, unknown> | null,
+    end: boolean,
+  ): void {
+    this.checkLeading(given);
+    let headers = given ?? null;
+    if (!this.sentAFrame && !this.local && this.peer.replyHeadersFor !== undefined) {
+      headers = this.peer.replyHeadersFor(headers, this);
+    }
+    const frame: Frame = { type: 'data', stream: this.id, payload, headers, end, trailers };
+    const encoded = this.peer.prepareFrame?.(frame) ?? frame;
+    this.commitLeading(headers);
+    this.peer.enqueue(encoded);
+  }
+
+  /** Throw `ProtocolError` for headers on a frame that is not this side's first (WSM-FRM-016). */
+  private checkLeading(headers: Record<string, unknown> | undefined): void {
     if (headers !== undefined && this.sentAFrame) {
       throw new ProtocolError(
         this.local
@@ -408,21 +422,19 @@ export class Stream<T = unknown> implements PromiseLike<T>, AsyncIterable<T> {
           : `stream ${this.id} has already sent its first frame; headers ride that one or none (WSM-FRM-016)`,
       );
     }
-    let leading = headers ?? null;
-    if (!this.sentAFrame && !this.local && this.peer.replyHeadersFor !== undefined) {
-      // Runs before `sentAFrame` is set, so if an interceptor throws, the first frame is still unsent
-      // (WSM-API-028).
-      leading = this.peer.replyHeadersFor(leading, this);
-    }
-    if (!this.sentAFrame && this.recorder !== null) {
-      this.recorder.local.headers = leading;
+  }
+
+  /** Record that this side's frame carrying `headers` is enqueued. */
+  private commitLeading(headers: Record<string, unknown> | null): void {
+    const first = !this.sentAFrame;
+    if (first && this.recorder !== null) {
+      this.recorder.local.headers = headers;
       this.recorder.answered();
     }
     this.sentAFrame = true;
     // On the answering side `replyHeaders` holds the headers this peer sent, matching what the opener
     // receives.
-    if (!this.local) this.acceptReplyHeaders(leading);
-    return leading;
+    if (first && !this.local) this.acceptReplyHeaders(headers);
   }
 
   /**

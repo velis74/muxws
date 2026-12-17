@@ -162,6 +162,10 @@ tree-shaken.
 `bytes` are **not** a payload type under JSON. `JsonCodec` raises `TypeError` for them and does not
 base64-encode them. Encode them in the application, or use a binary codec.
 
+JSON has no time type either. A TypeScript `Date` is encoded through its `toJSON()`, as its ISO 8601
+string (`"2026-12-16T12:00:00.123Z"`), and the remote decodes that string; a Python `datetime` raises
+`TypeError`. Under `MsgpackCodec` both cross as a point in time (WSM-CDC-031).
+
 The two ports emit the same bytes for strings, containers, booleans, null and integers up to 2⁵³.
 They differ on floats and on larger integers: Python writes `1.0`, `-0.0`, `1e+16`, `1e-07` where
 JavaScript writes `1`, `0`, `10000000000000000`, `1e-7`, and JavaScript rounds an integer beyond 2⁵³
@@ -289,7 +293,31 @@ choose integer widths and map formats differently, and both encodings are valid.
 ports assert round-trip only.
 
 Both ports accept maps with integer keys. Python decodes `{1: "a"}` with an `int` key, TypeScript
-with the string key `"1"`, because JavaScript object keys are strings.
+with the string key `"1"`, because JavaScript object keys are strings. In TypeScript a `Map` encodes as
+a msgpack map with every entry, its keys as strings or numbers, so `new Map([[1, 'a']])` reaches Python
+as `{1: "a"}`; a key of any other type, and a `Set`, throw `TypeError` (WSM-CDC-030).
+
+A point in time crosses as the msgpack timestamp extension (WSM-CDC-031). A TypeScript `Date` and a
+timezone-aware Python `datetime` encode as it; it decodes as a `Date` in TypeScript and as a
+`datetime` in UTC in Python, so `datetime(2026, 12, 16, 13, tzinfo=timezone(timedelta(hours=1)))`
+reaches TypeScript as `new Date('2026-12-16T12:00:00Z')` and comes back as
+`datetime(2026, 12, 16, 12, tzinfo=timezone.utc)`. A `Date` holds milliseconds, so the microseconds
+of a `datetime` below one millisecond are lost in TypeScript; between two Python peers they are kept.
+A naive `datetime` raises `ValueError`, and an invalid `Date` (`new Date(NaN)`) `TypeError`; under
+JSON an invalid `Date` is sent as `null`. A `Date` can hold instants after the year 9999 and before
+the year 1, which a `datetime` cannot: Python resets the stream of a frame carrying one with
+`PROTOCOL_ERROR` and keeps the connection. A timestamp outside a `Date`'s range decodes in TypeScript
+as an invalid `Date`.
+
+::: warning Map keys between Python and TypeScript
+The TypeScript decoder accepts only string and number map keys, and refuses the key `"__proto__"`.
+Python encodes every key `msgpack` packs, so a `bool`, `None`, `bytes` or tuple key sent to a
+TypeScript peer fails to decode there and closes the connection (WSM-FRM-005). A Python application
+talking to a TypeScript peer uses only `str`, `int` and `float` keys; between two Python peers every
+key round-trips. In TypeScript, the keys `1` and `"1"` of one map decode into one property holding the
+later entry's value, and an integer key above 2^53 loses precision. A TypeScript number key that is not
+a safe integer (`2 ** 60`) is encoded as a float and reaches Python as a `float` key.
+:::
 
 ### Signature
 
@@ -333,10 +361,22 @@ A codec instance whose `name` is `"msgpack"` and whose `binary` is `True` / `tru
 
 The constructor raises nothing. `decode` and `decode_payload` / `decodePayload` raise `ProtocolError`
 for input msgpack cannot parse, **and** for a `str` / `string`: a text WebSocket message cannot carry
-msgpack, and a text message on a binary connection is a protocol violation by the remote. `decode` also raises `ProtocolError`
-when the message decodes to something that is not a map. `encode` and `encode_payload` /
-`encodePayload` propagate whatever the underlying msgpack library raises for a value it cannot
-represent.
+msgpack, and a text message on a binary connection is a protocol violation by the remote. `decode`
+also raises `ProtocolError` when the message decodes to something that is not a map, and in TypeScript
+for a map key that is not a string or a number, or the key `"__proto__"`. In Python a timestamp outside
+the years 1 to 9999 raises `ProtocolError`; from `decode`, when the rest of the message decodes, it is
+the subclass `UndecodableValue`, whose `frame` is the envelope without payload, headers and trailers,
+and the peer resets that frame's stream (WSM-CDC-031).
+
+`encode` and `encode_payload` / `encodePayload` raise:
+
+- Python: `msgpack`'s own errors: `TypeError` for a type it cannot pack (`set`, any other object),
+  `ValueError` for a `datetime` without a timezone and for a circular structure, `OverflowError` for an
+  integer outside the 64-bit range.
+- TypeScript: `TypeError` for a `Set`, for a `Map` key that is not a string or a number
+  (WSM-CDC-030) and for an invalid `Date` (WSM-CDC-031); `@msgpack/msgpack`'s `Error` for a function, a symbol or a `bigint`
+  (`Unrecognized object`) and for nesting deeper than 100 levels, `Map` levels included, or a circular
+  structure (`Too deep objects in depth 101`).
 
 ### Example
 
