@@ -960,7 +960,12 @@ class Exchange:
     first_response: float | None
     duration: float
 
-    def as_dict(self, trim_payload_size: int | None = None) -> dict[str, Any]: ...
+    def as_dict(
+        self,
+        trim_payload_size: int | None = None,
+        *,
+        payload: Callable[[Any, Literal["request", "response"]], Any] | None = None,
+    ) -> dict[str, Any]: ...
 ```
 
 ```ts
@@ -969,8 +974,8 @@ export class Exchange {
   readonly stream: number;
   readonly openedBy: ExchangeParty;
   readonly oneway: boolean;
-  readonly request: ExchangeSide;
-  readonly response: ExchangeSide;
+  readonly request: Required<ExchangeSide>;
+  readonly response: Required<ExchangeSide>;
   readonly outcome: ExchangeOutcome;
   readonly resetBy: ExchangeParty | null;
   readonly code: number | null;
@@ -992,14 +997,15 @@ export class Exchange {
 | `oneway` | `bool` / `boolean` | required | True for a `notify()` stream (WSM-STM-040). |
 | `request` | `ExchangeSide` | required | What the side that opened the stream sent. |
 | `response` | `ExchangeSide` | required | What the other side sent. Empty for a `oneway` stream. |
-| `outcome` | `str` / `string` | required | `"ok"` when the stream closed without a reset, `"reset"` when either side reset it (a refusal and a handler error included), `"lost"` when the connection ended first (`ConnectionLost`). |
+| `outcome` | `str` / `string` | required | `"ok"` when the stream closed without a reset, `"reset"` when either side reset it (a refusal and a handler error included), `"lost"` when the connection ended first (`ConnectionLost`) or before every frame this peer queued on a stream that closed without a reset was written, such as a `notify()` whose `open` was still queued. |
 | `reset_by` / `resetBy` | `str \| None` / `string \| null` | required | For `"reset"`: `"local"` when this peer sent the `reset`, `"remote"` when it received it or a received `goaway` refused the stream. `None` / `null` otherwise. |
 | `code` | `int \| None` / `number \| null` | required | For `"reset"`: the [`ResetCode`](/api/errors) value. `None` / `null` otherwise. |
 | `reason` | `str \| None` / `string \| null` | required | For `"reset"`: the reason text of the `reset`. `None` / `null` otherwise. |
 | `started_at` / `startedAt` | `datetime` / `Date` | required | Wall-clock time at which the stream was created; timezone-aware UTC in Python. |
 | `first_response` / `firstResponseMs` | `float \| None` / `number \| null` | required | From the creation of the stream to the answering side's first `data` frame (a `reset` does not count), in **seconds** in Python and **milliseconds** in TypeScript, on a monotonic clock. For a stream this peer opened the answering side is the remote; for a remote stream it is this peer. `None` / `null` when the answering side sent no `data` frame. |
-| `duration` / `durationMs` | `float` / `number` | required | From the creation of the stream to the call of the handlers, in **seconds** in Python and **milliseconds** in TypeScript, on a monotonic clock. |
+| `duration` / `durationMs` | `float` / `number` | required | From the creation of the stream to its removal from the peer's stream table, in **seconds** in Python and **milliseconds** in TypeScript, on a monotonic clock. |
 | `as_dict(trim_payload_size=None)` / `asDict({ trimPayloadSize })` | `int \| None` / `number \| null` | `None` / `null` | Builds the JSON-ready record described under Return. `trim_payload_size` is a size in UTF-8 bytes; `None` / `null` trims nothing. |
+| `as_dict(payload=None)` / `asDict({ payload })` | `(value, side) -> value` | `None` / `null` | Keyword-only in Python. Called for every payload in `payloads`, in order, with a JSON-ready copy of the payload and its side, `"request"` or `"response"`. It may change the copy in place and return `None` / `undefined` (TypeScript also `null`), and the record holds the changed copy; any other return value takes the payload's place, made JSON-ready as the payload is. It runs before trimming, so it receives the whole value, for example to redact a key. |
 
 ### Return
 
@@ -1010,20 +1016,30 @@ for example to redact a value, does not change the `Exchange`. The keys appear i
 |---|---|
 | `ts` | `started_at` in ISO 8601 UTC with milliseconds and `Z`: `2026-11-19T09:32:22.359Z`. |
 | `conn`, `stream`, `opened_by`, `oneway` | As the fields. |
-| `request`, `response` | Each side as `{"headers", "payloads", "payload_count", "trailers", "ended"}` (see [`ExchangeSide`](#exchangeside)). |
+| `request`, `response` | Each side as `{"headers", "payloads", "payload_count", "bytes", "trailers", "ended"}` (see [`ExchangeSide`](#exchangeside)). |
 | `outcome`, `reset_by`, `code`, `reason` | As the fields; `null` for `None`. |
 | `first_response_ms`, `duration_ms` | The two durations in milliseconds, rounded to three decimals; `first_response_ms` is `null` when the answering side sent no `data` frame. |
 
 Binary values (`bytes`, `bytearray`, `memoryview` in Python; `Uint8Array` and other `ArrayBuffer` views
-in TypeScript) anywhere in headers, payloads or trailers become base64 strings.
+in TypeScript) anywhere in headers, payloads or trailers become base64 strings. In TypeScript any other
+object that is not an array or a plain object becomes what `JSON.stringify` writes for it: a `Date` its ISO
+string, an object with `toJSON()` that method's result, a class instance a plain object of its own
+enumerable properties. In Python a tuple, `set` or `frozenset` becomes a list, a `datetime`, `date` or `time`
+its `isoformat()`, an `Enum` member its value, and any other object that is not a string, number, bool or
+`None` a dict of its `__dict__`, else `str(value)`. An array, object, dict or list met again inside itself (a
+child holding its parent) becomes the string `"[Circular]"`; one met twice elsewhere is copied twice.
 
-With `trim_payload_size` set, each payload is serialised to the compact JSON text `JSON.stringify` writes,
-in both languages: numbers in JavaScript's form (`1.0` is `1`, `NaN` and infinities are `null`), object keys
-in JavaScript's property order (integer keys ascending first), lone surrogates escaped, and a value JSON
-cannot represent (a Python `datetime`, a TypeScript `bigint`) as the string `str(value)` / `String(value)`.
-If its UTF-8 length exceeds the limit, the payload is replaced by a string: its first `trim_payload_size`
-bytes, cut back to a character boundary, followed by `…(trimmed N bytes)…`, where `N` is the number of
-bytes cut off. A payload within the limit stays a value. Headers and trailers are never trimmed.
+The `payload` hook receives the payload after this conversion. The copy shares no object with the payload,
+so the hook may change it in place; the `Exchange` and the application's objects keep the original. An
+exception from the hook propagates out of `as_dict()` / `asDict()`.
+
+With `trim_payload_size` set, each payload (as the hook returned it) is serialised to the compact JSON text
+`JSON.stringify` writes, in both languages: numbers in JavaScript's form (`1.0` is `1`, `NaN` and infinities
+are `null`), object keys in JavaScript's property order (integer keys ascending first), lone surrogates
+escaped, and a value JSON cannot represent (a TypeScript `bigint`) as the string `String(value)`. If its UTF-8
+length exceeds the limit, the payload is replaced by a string: its first `trim_payload_size` bytes, cut back
+to a character boundary, followed by `…(trimmed N bytes)…`, where `N` is the number of bytes cut off. A
+payload within the limit stays a value. Headers and trailers are never trimmed.
 
 ### Raises
 
@@ -1107,6 +1123,7 @@ class ExchangeSide:
     payload_count: int
     trailers: dict[str, Any] | None
     ended: bool
+    bytes: int = 0
 ```
 
 ```ts
@@ -1116,6 +1133,7 @@ export interface ExchangeSide {
   readonly payloadCount: number;
   readonly trailers: Record<string, unknown> | null;
   readonly ended: boolean;
+  readonly bytes?: number;
 }
 ```
 
@@ -1125,14 +1143,15 @@ export interface ExchangeSide {
 |---|---|---|---|
 | `headers` | `dict \| None` / `Record<string, unknown> \| null` | required | The side's leading headers: the `open` frame's for the opening side, the reply headers for the other. `None` / `null` when the side sent none. |
 | `payloads` | `tuple` / `readonly unknown[]` | required | The side's payloads in order: the opening payload, then every payload sent or received after reassembly and decoding, cut to the handler's `max_payloads` / `maxPayloads`. A frame without a payload (`send_headers`, `end()` without a payload) adds none. |
-| `payload_count` / `payloadCount` | `int` / `number` | required | How many payloads the side sent on the stream, including those not in `payloads`. |
+| `payload_count` / `payloadCount` | `int` / `number` | required | How many payloads the side passed to `open`, `send`, `end` or `reply`, or this peer received from it, including those not in `payloads`. A payload this peer passed and a reset or a lost connection dropped before it was written counts here and in `payloads`, but not in `bytes`. |
 | `trailers` | `dict \| None` / `Record<string, unknown> \| null` | required | The trailers the side sent with its `end`, or `None` / `null`. |
 | `ended` | `bool` / `boolean` | required | Whether the side sent `end`. |
+| `bytes` | `int` / `number` | `0` | Encoded size of the side's payloads under the peer's codec, fragments as sent: for this peer's side the payloads of the frames it wrote, for the remote's side those of the frames it received. A fragment counts its `fragment` value; a whole payload counts what the codec's `encode_payload` / `encodePayload` writes for it, UTF-8 bytes of the JSON text under `json`, MessagePack bytes under `msgpack`, and 0 when the codec cannot encode it (a received `NaN` or lone surrogate under Python's `json`). Frame envelopes, headers and trailers do not count. Both peers report the same number for a side when their codecs encode its payloads to the same length and no frame was lost with the connection; a number can be written differently by the two languages (`1.0` is `1.0` in Python's JSON and `1` in TypeScript's, a float is a 64-bit MessagePack float in Python and can be an integer in TypeScript). Optional in TypeScript's interface; an `Exchange`'s sides always have it, and its constructor takes `0` for a side without it. |
 
 ### Return
 
 Python: a frozen `ExchangeSide`. TypeScript: a frozen object. In `as_dict()` / `asDict()` output a side is
-`{"headers", "payloads", "payload_count", "trailers", "ended"}`, in that order.
+`{"headers", "payloads", "payload_count", "bytes", "trailers", "ended"}`, in that order.
 
 ### Raises
 
@@ -1143,8 +1162,10 @@ Raises: nothing.
 ```python
 from muxws import ExchangeSide
 
-side = ExchangeSide(headers={"status": 200}, payloads=({"id": 7},), payload_count=3, trailers=None, ended=True)
-print(side.payloads, "of", side.payload_count, "| ended:", side.ended)
+side = ExchangeSide(
+    headers={"status": 200}, payloads=({"id": 7},), payload_count=3, trailers=None, ended=True, bytes=24
+)
+print(side.payloads, "of", side.payload_count, f"({side.bytes} bytes) | ended:", side.ended)
 ```
 
 ```ts
@@ -1156,20 +1177,23 @@ const side: ExchangeSide = {
   payloadCount: 3,
   trailers: null,
   ended: true,
+  bytes: 24,
 };
-console.log(side.payloads, 'of', side.payloadCount, '| ended:', side.ended);
+console.log(side.payloads, 'of', side.payloadCount, `(${side.bytes} bytes) | ended:`, side.ended);
 ```
 
-## `ExchangeOutcome` and `ExchangeParty` (TypeScript)
+## `ExchangeOutcome`, `ExchangeParty` and `ExchangeSideName` (TypeScript)
 
-The two string unions of [`Exchange`](#exchange): `outcome` is an `ExchangeOutcome`; `openedBy` and
-`resetBy` are `ExchangeParty` values. Python annotates the same fields with `Literal` types.
+The string unions of [`Exchange`](#exchange): `outcome` is an `ExchangeOutcome`; `openedBy` and
+`resetBy` are `ExchangeParty` values; the `payload` hook of `asDict()` receives the side of each payload as an
+`ExchangeSideName`. Python annotates the same values with `Literal` types.
 
 ### Signature
 
 ```ts
 export type ExchangeOutcome = 'ok' | 'reset' | 'lost';
 export type ExchangeParty = 'local' | 'remote';
+export type ExchangeSideName = 'request' | 'response';
 ```
 
 ### Parameters
@@ -1189,18 +1213,19 @@ Raises: nothing.
 ### Example
 
 ```ts
-import type { ExchangeOutcome, ExchangeParty } from 'muxws';
+import type { ExchangeOutcome, ExchangeParty, ExchangeSideName } from 'muxws';
 
 const outcome: ExchangeOutcome = 'reset';
 const resetBy: ExchangeParty = 'remote';
-console.log(outcome, 'by', resetBy);
+const side: ExchangeSideName = 'request';
+console.log(outcome, 'by', resetBy, 'on', side);
 ```
 
 ## `ExchangeOptions` and `ExchangeDictOptions` (TypeScript)
 
 The options objects of [`peer.onExchange()`](/api/peer#peer-onexchange-typescript) and
-[`Exchange.asDict()`](#exchange). Python takes the same options as keyword arguments: `max_payloads`
-and `trim_payload_size`.
+[`Exchange.asDict()`](#exchange). Python takes the same options as keyword arguments: `max_payloads`,
+`trim_payload_size` and `payload`.
 
 ### Signature
 
@@ -1211,6 +1236,7 @@ export interface ExchangeOptions {
 
 export interface ExchangeDictOptions {
   trimPayloadSize?: number | null;
+  payload?: ((value: unknown, side: ExchangeSideName) => unknown) | null;
 }
 ```
 
@@ -1220,6 +1246,7 @@ export interface ExchangeDictOptions {
 |---|---|---|---|
 | `maxPayloads` | `number \| null` | `100` | Payloads per side the handler receives; `null` for all. |
 | `trimPayloadSize` | `number \| null` | `null` | UTF-8 byte length above which a payload's JSON text is trimmed; `null` trims nothing. |
+| `payload` | `function \| null` | `null` | Maps each payload before trimming; see [`Exchange`](#exchange). |
 
 ### Return
 
@@ -1235,7 +1262,7 @@ Raises: nothing. The methods that take them throw `RangeError` for a negative or
 import type { ExchangeDictOptions, ExchangeOptions } from 'muxws';
 
 const timingOnly: ExchangeOptions = { maxPayloads: 0 };
-const trimmed: ExchangeDictOptions = { trimPayloadSize: 4096 };
+const trimmed: ExchangeDictOptions = { trimPayloadSize: 4096, payload: (value) => value };
 console.log(timingOnly, trimmed);
 ```
 
@@ -1252,6 +1279,7 @@ export type ExchangeSideDict = {
   headers: Record<string, unknown> | null;
   payloads: unknown[];
   payload_count: number;
+  bytes: number;
   trailers: Record<string, unknown> | null;
   ended: boolean;
 };

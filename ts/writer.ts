@@ -226,6 +226,11 @@ export class Writer {
     return this.queues.get(streamId)?.depth ?? 0;
   }
 
+  /** Whether the stream's lane holds a frame or fragment not yet handed to the socket. */
+  hasWork(streamId: number): boolean {
+    return this.queues.get(streamId)?.hasWork ?? false;
+  }
+
   preparedDepthOf(streamId: number): number {
     return this.queues.get(streamId)?.preparedDepth ?? 0;
   }

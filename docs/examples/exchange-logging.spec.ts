@@ -63,9 +63,16 @@ test('a long payload is trimmed and still redacted', async () => {
     stream.reply({ size: (payload as { blob: string }).blob.length }),
   );
 
-  const [record] = await linesOf(join(dir, 'exchanges.jsonl'), async () => {
+  const path = join(dir, 'exchanges.jsonl');
+
+  const [record] = await linesOf(path, async () => {
     await dialer.request({ password: 'hunter2', blob: 'z'.repeat(10_000) }, { timeoutMs: 5000 });
   });
 
-  expect(record).toMatchObject({ request: { payloads: ['***'] }, response: { payloads: [{ size: 10_000 }] } });
+  const [request] = (record.request as { payloads: string[] }).payloads;
+  expect(request.startsWith('{"password":"***","blob":"zzz')).toBe(true);
+  // 10 028 bytes of JSON after redaction, of which 4096 stay.
+  expect(request.endsWith('…(trimmed 5932 bytes)…')).toBe(true);
+  expect(record).toMatchObject({ response: { payloads: [{ size: 10_000 }] } });
+  expect(readFileSync(path, 'utf8')).not.toContain('hunter2');
 });

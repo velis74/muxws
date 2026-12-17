@@ -7,6 +7,41 @@ below.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.10] - 2026-12-16
+
+### Added
+
+- `Exchange.as_dict(trim_payload_size=None, *, payload=None)` (TypeScript `asDict({ trimPayloadSize, payload })`):
+  `payload(value, side)` is called with a JSON-ready copy of each payload and its side (`"request"` or
+  `"response"`) before trimming. Returning `None` (TypeScript `undefined` or `null`) keeps the copy, changed in
+  place or not; any other return value, made JSON-ready, takes the payload's place in the record. A redaction hook
+  receives the whole value of a payload the record holds trimmed (WSM-OBS-010). TypeScript exports
+  `ExchangeSideName`.
+- `ExchangeSide.bytes` (TypeScript `bytes`, optional in the `ExchangeSide` interface and always set on an
+  `Exchange`'s sides), also `bytes` in each side of the `as_dict` record: the encoded size of the side's payloads
+  under the peer's codec, fragments as sent, written by this peer or received from the remote; frame envelopes,
+  headers and trailers not counted. Both peers report the same number when they encode the payloads to the same
+  length; Python and TypeScript can write a number differently (JSON `1.0` and `1`) (WSM-OBS-012).
+
+### Changed
+
+- An `on_exchange` handler is called once the stream has left the stream table and the frames this peer queued
+  on it have been written or dropped, instead of when it left the stream table (WSM-OBS-004).
+- The exchange log recipe (`docs/examples/exchange_logging.py`, `exchange-logging.ts`) redacts payloads in place
+  through the `payload` hook.
+
+### Fixed
+
+- An exchange whose stream closed without a reset but whose frames the connection ended before writing, such as a
+  `notify()` whose `open` was still queued, has the outcome `"lost"` instead of `"ok"` (WSM-OBS-006).
+- `as_dict()` / `asDict()` copies an array, object, dict or list that holds itself (a child with a pointer to its
+  parent) with the string `"[Circular]"` in place of the repeated container, instead of recursing without end.
+- Python `as_dict()` returns a JSON-ready record also for a payload or a `payload` hook result holding a `set`,
+  `frozenset`, `datetime`, `date`, `time`, `Enum` member or another object, as TypeScript does (WSM-OBS-010).
+- TypeScript `asDict()` copies a `Date`, a class instance or another non-plain object in a payload, header or
+  trailer as `JSON.stringify` writes it, instead of holding it by reference, so the record is JSON-ready and a
+  change to it does not reach the application's object.
+
 ## [0.4.9] - 2026-12-02
 
 ### Fixed

@@ -1003,10 +1003,12 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
 - **WSM-OBS-004** `peer.on_exchange(handler, max_payloads=100)` (TypeScript
   `onExchange(handler, { maxPayloads })`) MUST call every registered handler, in registration order, exactly
   once per `Stream` object the peer creates (local `open`, `request`, `notify`, or an accepted remote `open`),
-  when the stream leaves the peer's stream table, on every close path. A stream is recorded only if at least
-  one handler is registered when its `Stream` object is created; a stream created with none registered MUST
-  NOT fire. An `open` that gets no `Stream` object (an `open` refused or a `oneway` open dropped at the
-  concurrency limit, WSM-STM-036, WSM-STM-040) MUST NOT fire. Registrations persist across reconnects.
+  on every close path, once the stream has left the peer's stream table and the writer holds none of its
+  frames: each frame this peer queued on the stream has been written or dropped (WSM-FRM-014, WSM-RCN-042). A
+  stream is recorded only if at least one handler is registered when its `Stream` object is created; a stream
+  created with none registered MUST NOT fire. An `open` that gets no `Stream` object (an `open` refused or a
+  `oneway` open dropped at the concurrency limit, WSM-STM-036, WSM-STM-040) MUST NOT fire. Registrations persist
+  across reconnects.
 - **WSM-OBS-005** The handler MUST receive an immutable `Exchange` with two `ExchangeSide`s: `request`, what
   the side that opened the stream sent, and `response`, what the other side sent; both peers assign
   the sides the same way. Each side holds its leading headers, its payloads in order, the count of
@@ -1014,31 +1016,54 @@ of `reason`: Python uses `repr()`, TypeScript `JSON.stringify`
   reassembly and decoding, never a fragment; a frame without a payload adds none.
 - **WSM-OBS-006** `outcome` MUST be `"ok"` when the stream closes without a reset (both sides ended, or a
   `oneway` stream closed), `"reset"` when either side reset it, a refusal and a handler error included, and
-  `"lost"` when the connection ended first (`ConnectionLost`). For `"reset"`, `reset_by` is `"local"` or
-  `"remote"` and `code` and `reason` are those of the `reset`; for the other outcomes all three are null.
+  `"lost"` when the connection ended first (`ConnectionLost`) or, on a stream that closed without a reset,
+  before every frame this peer queued on it was written (a `notify` whose `open` was still queued). For
+  `"reset"`, `reset_by` is `"local"` or `"remote"` and `code` and `reason` are those of the `reset`; for the
+  other outcomes all three are null.
 - **WSM-OBS-007** `started_at` MUST be the wall-clock time at which the `Stream` object was created.
   `first_response` (from creation to the answering side's first `data` frame, a `reset` not counted; null when it
   sent none) and
-  `duration` (from creation to the call) MUST be measured with a monotonic clock, in seconds in Python and in
-  milliseconds in TypeScript (`firstResponseMs`, `durationMs`).
+  `duration` (from creation to the stream leaving the peer's stream table) MUST be measured with a monotonic
+  clock, in seconds in Python and in milliseconds in TypeScript (`firstResponseMs`, `durationMs`).
 - **WSM-OBS-008** `max_payloads` MUST be a non-negative integer or null (unlimited); any other value is
   rejected at registration. The peer records per side up to the largest limit among the handlers registered
   when the stream is created; each handler receives the first `max_payloads` of them. `payload_count` counts
-  every payload regardless of the limit.
+  every payload regardless of the limit: for this peer's side each payload passed to `open`, `send`, `end` or
+  `reply`, written or not; for the remote's side each payload received.
 - **WSM-OBS-009** A handler MUST be called synchronously. An exception from it MUST be logged as an
   `on_frame` handler error is (WSM-OBS-003), the remaining handlers MUST run, and the stream and the
   connection MUST be unaffected. A returned value, a coroutine or promise included, is ignored.
-- **WSM-OBS-010** `Exchange.as_dict(trim_payload_size=None)` (TypeScript `asDict({ trimPayloadSize })`) MUST
-  return a new JSON-ready structure with the keys, in order, `ts`, `conn`, `stream`, `opened_by`, `oneway`,
-  `request`, `response`, `outcome`, `reset_by`, `code`, `reason`, `first_response_ms`, `duration_ms`, and per
-  side `headers`, `payloads`, `payload_count`, `trailers`, `ended`. `ts` is `started_at` in ISO 8601 UTC with
-  milliseconds and `Z`; the two durations are milliseconds rounded to three decimals. Binary values in
-  headers, payloads and trailers become base64 strings. With a `trim_payload_size`, a payload whose compact
-  JSON text exceeds that many UTF-8 bytes is replaced by a string: its first `trim_payload_size` bytes cut
-  back to a character boundary, followed by `…(trimmed N bytes)…`, where `N` is the number of bytes cut off.
+- **WSM-OBS-010** `Exchange.as_dict(trim_payload_size=None, *, payload=None)` (TypeScript `asDict({ trimPayloadSize,
+  payload })`) MUST return a new JSON-ready structure with the keys, in order, `ts`, `conn`, `stream`, `opened_by`,
+  `oneway`, `request`, `response`, `outcome`, `reset_by`, `code`, `reason`, `first_response_ms`, `duration_ms`, and per
+  side `headers`, `payloads`, `payload_count`, `bytes`, `trailers`, `ended`. `ts` is `started_at` in ISO 8601 UTC with
+  milliseconds and `Z`; the two durations are milliseconds rounded to three decimals. Binary values in headers, payloads
+  and trailers become base64 strings. A `payload` hook is called as `payload(value, side)` for every recorded payload,
+  in order, with `side` `"request"` or `"response"` and a JSON-ready copy of the payload that shares no object with the
+  payload; in TypeScript an object that is neither an array, a plain object nor binary is copied as `JSON.stringify`
+  writes it (`toJSON()`, else its own enumerable properties); in Python a tuple, set or frozenset becomes a list, a
+  `datetime`, `date` or `time` its `isoformat()`, an `Enum` member its value, and any other object that is not a
+  string, number, bool or None a dict of its `__dict__`, else `str(value)`. A container met again inside itself
+  becomes the string `"[Circular]"`. A return value of null (TypeScript `null` or
+  `undefined`) keeps the copy, changed in place or not; any other return value, made JSON-ready the same way, takes
+  the payload's place. The kept or returned value is what trimming measures. With a `trim_payload_size`, a payload
+  whose compact JSON text exceeds that many UTF-8 bytes is replaced by a string: its first `trim_payload_size` bytes
+  cut back to a character boundary, followed by `…(trimmed N bytes)…`, where `N` is the number of bytes cut off.
   Headers and trailers are never trimmed; a negative or non-integer limit is rejected.
 - **WSM-OBS-011** Both reference implementations MUST produce the same `as_dict` output for the same
   exchange. `on_exchange` hands payloads to application code; the peer itself still logs none (WSM-OBS-002).
+- **WSM-OBS-012** `ExchangeSide.bytes` MUST be the encoded size of the side's payloads under this peer's codec,
+  fragments as sent, regardless of `max_payloads`: for this peer's side the payloads of the `open` and `data`
+  frames it wrote, counted when written, for the remote's side those of the frames it received, counted on
+  receipt. A fragment counts the encoded length of its `fragment` value (WSM-FRG-002). A whole payload counts
+  the encoded length of `encode_payload(payload)`; it fits in one frame, so the cost is bounded, and the peer
+  computes it only for a recorded stream. A payload `encode_payload` cannot encode adds nothing, and counting
+  MUST NOT fail the read or write loop. A frame without a payload, envelopes, headers, trailers and `reset`
+  frames count nothing, and a payload dropped before it was written counts nothing. A peer with no handler
+  registered and no exchange waiting for its frames MUST do no exchange bookkeeping per written frame. Both
+  peers report the same `bytes` for a side of a stream when their codecs encode its payloads to the same length
+  and no frame was lost with the connection; the two reference implementations can write a number differently
+  (JSON `1.0` and `1`).
 
 ### 5.11 `WSM-PKG-` — packaging
 

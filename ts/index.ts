@@ -72,6 +72,7 @@ export {
   type ExchangeParty,
   type ExchangeSide,
   type ExchangeSideDict,
+  type ExchangeSideName,
 } from './exchange';
 export { ABSENT, type Absent, type Frame, V1_FRAME_TYPES, framesEqual, fromMapping, toMapping } from './frames';
 export { Assembler, MAX_FRAME_BYTES, encodedLength, splitFrame } from './fragment';

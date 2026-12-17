@@ -297,9 +297,50 @@ describe('a streamed exchange and maxPayloads', () => {
       expect(exchange.request.payloadCount).toBe(1);
       expect(exchange.response.payloads).toEqual([]);
       expect(exchange.response.payloadCount).toBe(5);
+      // `"export"` is 8 bytes of JSON, each `{"index":N}` 11; headers and trailers are not counted.
+      expect(exchange.request.bytes).toBe(8);
+      expect(exchange.response.bytes).toBe(5 * 11);
       expect(exchange.response.trailers).toEqual({ rows: 5 });
       expect(exchange.durationMs).toBeGreaterThanOrEqual(0);
     });
+  });
+
+  it('counts the bytes of a fragmented payload as its encoded size on both peers', async () => {
+    pair = await startPair(async (payload, stream) => {
+      await stream.reply({ answer: payload });
+    });
+
+    const stream = pair.client.open({ text: 'é'.repeat(50_000) }, { end: true });
+    await stream;
+
+    const { client, server } = await bothSides(pair, stream.id);
+    [client, server].forEach((exchange) => {
+      // 2 bytes per `é`, plus `{"text":""}`: larger than one frame, so the payload crossed in fragments.
+      expect(exchange.request.bytes).toBe(100_011);
+      // `{"answer":` and `}` around the request.
+      expect(exchange.response.bytes).toBe(100_011 + 11);
+    });
+  });
+
+  it('counts written frames only: a payload a reset drops adds no bytes', async () => {
+    pair = await startPair(async (_payload, stream) => {
+      await new Promise<void>((resolve) => {
+        stream.signal.addEventListener('abort', () => resolve());
+      });
+    });
+
+    // Both calls enqueue synchronously, so the writer sends none of the payload before the reset drops it.
+    const stream = pair.client.open('x');
+    const sent = stream.send({ text: 'y'.repeat(200_000) });
+    const cancelled = stream.cancel();
+    await Promise.allSettled([sent, cancelled]);
+
+    await until(() => forStream(pair!.clientExchanges, stream.id).length > 0, 'the client exchange');
+    const [exchange] = forStream(pair.clientExchanges, stream.id);
+    expect(exchange.outcome).toBe('reset');
+    expect(exchange.request.payloadCount).toBe(2);
+    // `"x"`, on the `open` that a reset does not drop (WSM-STM-003).
+    expect(exchange.request.bytes).toBe(3);
   });
 
   it('gives each of several handlers its own cut, in registration order', async () => {
@@ -633,7 +674,7 @@ describe('asDict()', () => {
       'first_response_ms',
       'duration_ms',
     ]);
-    const sideKeys = ['headers', 'payloads', 'payload_count', 'trailers', 'ended'];
+    const sideKeys = ['headers', 'payloads', 'payload_count', 'bytes', 'trailers', 'ended'];
     expect(Object.keys(dict.request as object)).toEqual(sideKeys);
     expect(Object.keys(dict.response as object)).toEqual(sideKeys);
 
@@ -651,6 +692,7 @@ describe('asDict()', () => {
       headers: { 'x-trace': 't' },
       payloads: [{ q: 1 }],
       payload_count: 1,
+      bytes: 7,
       trailers: null,
       ended: true,
     });
@@ -658,6 +700,7 @@ describe('asDict()', () => {
       headers: { 'x-reply': 'long-header-value-never-trimmed' },
       payloads: [{ a: 2 }],
       payload_count: 1,
+      bytes: 7,
       trailers: null,
       ended: true,
     });
@@ -743,12 +786,15 @@ describe('asDict()', () => {
     const { client, server } = await bothSides(pair, stream.id);
     [client, server].forEach((exchange) => {
       const dict = exchange.asDict() as {
-        request: { headers: Record<string, unknown>; payloads: unknown[] };
-        response: { payloads: unknown[] };
+        request: { headers: Record<string, unknown>; payloads: unknown[]; bytes: number };
+        response: { payloads: unknown[]; bytes: number };
       };
       expect(dict.request.payloads).toEqual(['AAEC+g==']);
       expect(dict.request.headers).toEqual({ blob: '/w==' });
       expect(dict.response.payloads).toEqual(['AQID']);
+      // The MessagePack encoding: a 2-byte bin header before the 4 and the 3 bytes.
+      expect(dict.request.bytes).toBe(6);
+      expect(dict.response.bytes).toBe(5);
       expect(JSON.parse(JSON.stringify(dict))).toEqual(dict);
     });
   });

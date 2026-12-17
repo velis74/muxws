@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import json
 import logging
 import re
 
@@ -19,7 +20,7 @@ import websockets
 import muxws
 
 from muxws import Exchange
-from muxws.errors import RemoteError, ResetCode, StreamRefused, StreamReset
+from muxws.errors import ConnectionClosed, RemoteError, ResetCode, StreamRefused, StreamReset
 from muxws.frames import Frame
 from muxws.peer import Peer
 from muxws.stream import Stream
@@ -41,7 +42,7 @@ EXCHANGE_KEYS = [
     "first_response_ms",
     "duration_ms",
 ]
-SIDE_KEYS = ["headers", "payloads", "payload_count", "trailers", "ended"]
+SIDE_KEYS = ["headers", "payloads", "payload_count", "bytes", "trailers", "ended"]
 TS_FORMAT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 HAS_MSGPACK = importlib.util.find_spec("msgpack") is not None
 
@@ -279,9 +280,78 @@ async def test_max_payloads_zero_reports_timing_and_outcome_without_payloads(mak
     assert exchange.request.payload_count == 1
     assert exchange.response.payloads == ()
     assert exchange.response.payload_count == 4
+    # `{"count":4}` is 11 bytes of JSON, each `{"row":N}` 9; headers and trailers are not counted.
+    assert exchange.request.bytes == 11
+    assert exchange.response.bytes == 4 * 9
     assert exchange.response.headers == {"kind": "rows"}
     assert exchange.response.trailers == {"rows": 4}
     assert exchange.duration >= 0
+
+
+async def test_bytes_of_a_fragmented_payload_are_its_encoded_size_on_both_peers(make_link):
+    on_client, on_server = Recorder(), Recorder()
+    link = await make_link(server=recording(unary_handler, on_server), client=recording(None, on_client))
+    payload = {"text": "é" * 50_000}
+
+    await link.client.request(payload)
+    [client_side] = await on_client.wait()
+    [server_side] = await on_server.wait()
+
+    # 2 bytes per `é`, plus `{"text":""}`: larger than one frame, so the payload crossed in fragments.
+    assert client_side.request.bytes == server_side.request.bytes == 100_011
+    # `{"answer":` and `}` around the request.
+    assert client_side.response.bytes == server_side.response.bytes == 100_011 + 11
+
+
+async def test_bytes_count_written_frames_only_and_a_payload_a_reset_drops_counts_none(make_link):
+    on_client = Recorder()
+
+    async def wait_for_close(_payload: Any, stream: Stream) -> None:
+        await stream.closed.wait()
+
+    link = await make_link(server=lambda peer: peer.on_stream(wait_for_close), client=recording(None, on_client))
+
+    # Nothing suspends between these calls, so the writer sends none of the payload before the reset drops it.
+    stream = link.client.open("x")
+    await stream.send({"text": "y" * 200_000})
+    await stream.cancel()
+    [exchange] = await on_client.wait()
+
+    assert exchange.outcome == "reset"
+    assert exchange.request.payload_count == 2
+    # `"x"`, on the `open` that a reset does not drop (WSM-STM-003).
+    assert exchange.request.bytes == 3
+
+
+@pytest.mark.parametrize(
+    ("message", "payload_bytes"),
+    [
+        ('{"type":"open","stream":1,"end":true,"headers":{"x":NaN},"payload":1}', 1),
+        ('{"type":"open","stream":1,"end":true,"headers":{"x":"\\ud800"},"payload":1}', 1),
+        ('{"type":"open","stream":1,"end":true,"headers":{"a":1e-7,"b":1e-7},"payload":1}', 1),
+        ('{"type":"open","stream":1,"end":true,"payload":"\\ud800"}', 0),
+    ],
+    ids=["nan-header", "lone-surrogate-header", "js-number-header", "unencodable-payload"],
+)
+async def test_counting_a_received_frame_the_codec_cannot_encode_again_keeps_the_connection(message, payload_bytes):
+    """Headers do not count; a payload `encode_payload` cannot encode counts nothing (WSM-OBS-012)."""
+    on_server = Recorder()
+
+    async def handle(connection: Any) -> None:
+        peer = await muxws.accept(WebsocketsSocket(connection), codec=muxws.get_codec("json"))
+        recording(lambda _payload, stream: stream.reply("ok"), on_server)(peer)
+        await peer.serve()
+
+    async with websockets.serve(handle, "127.0.0.1", 0, select_subprotocol=muxws.select_subprotocol) as service:
+        port = service.sockets[0].getsockname()[1]
+        async with websockets.connect(f"ws://127.0.0.1:{port}", subprotocols=offer("json")) as connection:
+            await connection.send(message)
+            reply = json.loads(await asyncio.wait_for(connection.recv(), 3.0))
+            [exchange] = await on_server.wait()
+
+    assert reply == {"type": "data", "stream": 1, "end": True, "payload": "ok"}
+    assert exchange.outcome == "ok"
+    assert exchange.request.bytes == payload_bytes
 
 
 async def test_two_handlers_with_different_limits_each_receive_payloads_up_to_their_own_limit(make_link):
@@ -464,6 +534,56 @@ async def test_notify_is_reported_as_a_oneway_exchange_on_both_peers(make_link):
         assert exchange.first_response is None
 
 
+class StuckSocket:
+    """Accepts the first message, then holds every later send until the socket closes."""
+
+    subprotocol = "muxws.v1.json"
+
+    def __init__(self) -> None:
+        self.sent = 0
+        self.closed = asyncio.Event()
+
+    async def send_text(self, _message: str) -> None:
+        self.sent += 1
+        if self.sent > 1:
+            await asyncio.Event().wait()
+
+    async def send_bytes(self, _message: bytes) -> None:
+        raise AssertionError("json sends text")
+
+    async def receive(self) -> str:
+        await self.closed.wait()
+        raise ConnectionClosed("gone", code=1006)
+
+    async def close(self, _code: int = 1000, _reason: str = "") -> None:
+        self.closed.set()
+
+
+@pytest.mark.parametrize("end", ["close", "death"])
+async def test_a_notify_whose_open_was_never_written_is_lost(end):
+    socket = StuckSocket()
+    peer = Peer(socket, codec=muxws.get_codec("json"), is_dialer=True)
+    events: list[tuple[Any, ...]] = []
+    peer.on_exchange(lambda exchange: events.append((exchange.stream, exchange.outcome, exchange.request.bytes)))
+    peer.on_close(lambda _reason: events.append(("closed",)))
+    serving = asyncio.create_task(peer.serve())
+
+    peer.open("first", end=True)
+    await asyncio.sleep(0.01)
+    await peer.notify({"n": 1})
+    await asyncio.sleep(0.01)
+    assert events == [], "a oneway exchange fires once its frames are written or dropped"
+
+    if end == "close":
+        await asyncio.wait_for(peer.close(drain=0.1), 5.0)
+    else:
+        socket.closed.set()
+    await asyncio.wait_for(serving, 5.0)
+
+    # The first stream's open (7 bytes) was written; its answer never came. The notify's open was not written.
+    assert events == [(3, "lost", 0), (1, "lost", 7), ("closed",)]
+
+
 # ---------------------------------------------------------------------------------------------- timing
 
 
@@ -536,6 +656,7 @@ async def test_as_dict_has_a_fixed_key_order_and_json_ready_values(make_link):
         "headers": {"trace": "abc"},
         "payloads": [{"q": 1}],
         "payload_count": 1,
+        "bytes": 7,
         "trailers": None,
         "ended": True,
     }
@@ -643,6 +764,8 @@ async def test_as_dict_turns_bytes_into_base64_under_a_binary_codec(make_link):
     assert record["request"]["payloads"] == [expected]
     assert record["response"]["payloads"] == [expected]
     assert exchange.request.payloads == (payload,), "as_dict converted the recorded value in place"
+    # The MessagePack encoding: map 1, "blob" 5, bin 3 + 2, "parts" 6, array 1, bin 2 + 2, "text" 5.
+    assert exchange.request.bytes == exchange.response.bytes == 27
 
 
 # ---------------------------------------------------------------------------------------------- handler behaviour

@@ -25,7 +25,15 @@ export interface ExchangeSide {
   readonly trailers: Record<string, unknown> | null;
   /** Whether the side sent `end`. */
   readonly ended: boolean;
+  /**
+   * Payload bytes of the side's frames on the wire: what this peer wrote, or what it received. Always set on an
+   * `Exchange`'s sides; `Exchange`'s constructor takes 0 for a side without it.
+   */
+  readonly bytes?: number;
 }
+
+/** Which side of an exchange a payload belongs to. */
+export type ExchangeSideName = 'request' | 'response';
 
 /** `onExchange()`'s options object. */
 export interface ExchangeOptions {
@@ -37,6 +45,12 @@ export interface ExchangeOptions {
 export interface ExchangeDictOptions {
   /** The UTF-8 byte length above which a payload's JSON text is trimmed; `null` (default) for no trimming. */
   trimPayloadSize?: number | null;
+  /**
+   * Called with a JSON-ready copy of each payload and its side, before trimming. It may change the copy in place
+   * and return `undefined` (or `null`), which keeps the copy, or return the value the record holds instead; that
+   * value is made JSON-ready as the payload is.
+   */
+  payload?: ((value: unknown, side: ExchangeSideName) => unknown) | null;
 }
 
 /** One side of `asDict()`'s result. */
@@ -44,6 +58,7 @@ export type ExchangeSideDict = {
   headers: Record<string, unknown> | null;
   payloads: unknown[];
   payload_count: number;
+  bytes: number;
   trailers: Record<string, unknown> | null;
   ended: boolean;
 };
@@ -97,9 +112,9 @@ export class Exchange {
   readonly openedBy: ExchangeParty;
   readonly oneway: boolean;
   /** What the side that opened the stream sent. */
-  readonly request: ExchangeSide;
+  readonly request: Required<ExchangeSide>;
   /** What the other side sent. */
-  readonly response: ExchangeSide;
+  readonly response: Required<ExchangeSide>;
   readonly outcome: ExchangeOutcome;
   /** Who sent or caused the reset; `null` unless `outcome` is `'reset'`. */
   readonly resetBy: ExchangeParty | null;
@@ -122,8 +137,8 @@ export class Exchange {
     this.stream = init.stream;
     this.openedBy = init.openedBy;
     this.oneway = init.oneway;
-    this.request = Object.freeze({ ...init.request, payloads: Object.freeze([...init.request.payloads]) });
-    this.response = Object.freeze({ ...init.response, payloads: Object.freeze([...init.response.payloads]) });
+    this.request = frozenSide(init.request);
+    this.response = frozenSide(init.response);
     this.outcome = init.outcome;
     this.resetBy = init.resetBy;
     this.code = init.code;
@@ -135,8 +150,9 @@ export class Exchange {
   }
 
   /**
-   * A fresh JSON-ready object. Binary values become base64 strings; with `trimPayloadSize`, a payload
-   * whose JSON text is longer than that many UTF-8 bytes is replaced by its trimmed text.
+   * A fresh JSON-ready object. Binary values become base64 strings; the `payload` hook maps each payload, then,
+   * with `trimPayloadSize`, a payload whose JSON text is longer than that many UTF-8 bytes is replaced by its
+   * trimmed text.
    *
    * Throws `RangeError` for a negative or non-integer `trimPayloadSize`.
    */
@@ -151,8 +167,8 @@ export class Exchange {
       stream: this.stream,
       opened_by: this.openedBy,
       oneway: this.oneway,
-      request: sideDict(this.request, limit),
-      response: sideDict(this.response, limit),
+      request: sideDict(this.request, 'request', limit, options.payload ?? null),
+      response: sideDict(this.response, 'response', limit, options.payload ?? null),
       outcome: this.outcome,
       reset_by: this.resetBy,
       code: this.code,
@@ -167,34 +183,57 @@ function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function sideDict(side: ExchangeSide, limit: number | null): ExchangeSideDict {
+function frozenSide(side: ExchangeSide): Required<ExchangeSide> {
+  return Object.freeze({ ...side, payloads: Object.freeze([...side.payloads]), bytes: side.bytes ?? 0 });
+}
+
+function sideDict(
+  side: Required<ExchangeSide>,
+  name: ExchangeSideName,
+  limit: number | null,
+  hook: ((value: unknown, side: ExchangeSideName) => unknown) | null,
+): ExchangeSideDict {
   return {
     headers: side.headers === null ? null : (jsonReady(side.headers) as Record<string, unknown>),
     payloads: side.payloads.map((payload) => {
-      const ready = jsonReady(payload);
+      const ready = hook === null ? jsonReady(payload) : hooked(hook, jsonReady(payload), name);
       return limit === null ? ready : trimmed(ready, limit);
     }),
     payload_count: side.payloadCount,
+    bytes: side.bytes,
     trailers: side.trailers === null ? null : (jsonReady(side.trailers) as Record<string, unknown>),
     ended: side.ended,
   };
 }
 
-/** A copy of `value` with arrays and plain objects copied and binary values as base64 strings. */
-function jsonReady(value: unknown): unknown {
-  if (value instanceof ArrayBuffer) return base64(new Uint8Array(value));
-  if (ArrayBuffer.isView(value)) return base64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-  if (Array.isArray(value)) return value.map(jsonReady);
-  if (isPlainObject(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonReady(item)]));
-  }
-  return value;
+/** The hook's result for `value`: `value` itself, changed in place, when the hook returns `undefined` or `null`. */
+function hooked(hook: (value: unknown, side: ExchangeSideName) => unknown, value: unknown, name: ExchangeSideName) {
+  const result = hook(value, name);
+  return result === undefined || result === null ? value : jsonReady(result);
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object') return false;
-  const prototype = Object.getPrototypeOf(value) as unknown;
-  return prototype === Object.prototype || prototype === null;
+/** Takes the place of an object that holds itself, directly or deeper, in a JSON-ready copy. */
+const CIRCULAR = '[Circular]';
+
+/**
+ * A deep copy of `value` that shares no object with it. Binary values become base64 strings; any other object
+ * becomes what `JSON.stringify` writes for it: the result of its `toJSON()` (a `Date` its ISO string), else its
+ * own enumerable properties (a `Map` or `Set` none). An object met again inside itself becomes `CIRCULAR`.
+ */
+function jsonReady(value: unknown, path: Set<object> = new Set()): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof ArrayBuffer) return base64(new Uint8Array(value));
+  if (ArrayBuffer.isView(value)) return base64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  if (path.has(value)) return CIRCULAR;
+  path.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((item) => jsonReady(item, path));
+    const toJSON = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJSON === 'function') return jsonReady(toJSON.call(value, ''), path);
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonReady(item, path)]));
+  } finally {
+    path.delete(value);
+  }
 }
 
 function base64(bytes: Uint8Array): string {
@@ -245,7 +284,10 @@ export function limitExchange(exchange: Exchange, maxPayloads: number | null): E
   ) {
     return exchange;
   }
-  const cut = (side: ExchangeSide): ExchangeSide => ({ ...side, payloads: side.payloads.slice(0, maxPayloads) });
+  const cut = (side: Required<ExchangeSide>): Required<ExchangeSide> => ({
+    ...side,
+    payloads: side.payloads.slice(0, maxPayloads),
+  });
   return new Exchange({ ...exchange, request: cut(exchange.request), response: cut(exchange.response) });
 }
 
@@ -261,6 +303,8 @@ export class SideRecord {
   headers: Record<string, unknown> | null = null;
   readonly payloads: unknown[] = [];
   payloadCount = 0;
+  /** Payload bytes of the side's frames, added by the peer as it writes or receives them. */
+  bytes = 0;
   trailers: Record<string, unknown> | null = null;
   ended = false;
 
@@ -290,6 +334,11 @@ export class ExchangeRecorder {
   private cause: 'normal' | StreamReset = 'normal';
   private resetBy: ExchangeParty = 'local';
 
+  /** `performance.now()` at which the stream left the peer's stream table; `null` while it is live. */
+  endedMs: number | null = null;
+  /** Whether the connection ended before every frame this peer queued on the stream was written. */
+  unwritten = false;
+
   constructor(
     private readonly conn: string,
     limit: number | null,
@@ -311,12 +360,14 @@ export class ExchangeRecorder {
 
   /** The `Exchange` of the closed stream, with every recorded payload. */
   finish(stream: { readonly id: number; readonly local: boolean; readonly oneway: boolean }): Exchange {
-    const durationMs = globalThis.performance.now() - this.startMs;
+    const durationMs = (this.endedMs ?? globalThis.performance.now()) - this.startMs;
     const opener = stream.local ? this.local : this.remote;
     const answerer = stream.local ? this.remote : this.local;
     let outcome: ExchangeOutcome = 'ok';
     if (this.cause !== 'normal') {
       outcome = this.resetBy === 'local' && this.cause instanceof ConnectionLost ? 'lost' : 'reset';
+    } else if (this.unwritten) {
+      outcome = 'lost';
     }
     const reset = outcome === 'reset' && this.cause !== 'normal' ? this.cause : null;
     return new Exchange({
@@ -344,5 +395,6 @@ function sideOf(record: SideRecord): ExchangeSide {
     payloadCount: record.payloadCount,
     trailers: record.trailers,
     ended: record.ended,
+    bytes: record.bytes,
   };
 }

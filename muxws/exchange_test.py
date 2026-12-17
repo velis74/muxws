@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
 
 import pytest
 
@@ -61,7 +62,7 @@ def test_as_dict_key_order_timestamp_and_milliseconds():
         "first_response_ms",
         "duration_ms",
     ]
-    assert list(result["request"]) == ["headers", "payloads", "payload_count", "trailers", "ended"]
+    assert list(result["request"]) == ["headers", "payloads", "payload_count", "bytes", "trailers", "ended"]
     assert result["ts"] == "2026-11-19T09:32:22.359Z"
     assert result["first_response_ms"] == 1.234
     assert result["duration_ms"] == 250.0
@@ -102,6 +103,96 @@ def test_as_dict_is_a_fresh_structure():
     assert headers == {"auth": "token"}
     assert payload == {"user": {"pin": "x"}}
     assert exchange.request.payloads[0] is payload
+
+
+def test_payload_hook_redacts_a_copy_of_each_payload_before_trimming():
+    secret = {"password": "hunter2", "blob": b"\x00\x01", "text": "z" * 40}
+    original = dict(secret)
+    mask = "***"
+    exchange = _exchange(_side([secret, "plain"]), _side(["reply"]))
+    seen: list[tuple[object, str]] = []
+
+    def redact(value, side):
+        seen.append((value, side))
+        if isinstance(value, dict):
+            value["password"] = mask
+        return value
+
+    result = exchange.as_dict(trim_payload_size=30, payload=redact)
+
+    assert [side for _, side in seen] == ["request", "request", "response"]
+    assert seen[0][0]["blob"] == "AAE="
+    # The redacted payload is 82 bytes of compact JSON; the first 30 stay.
+    assert result["request"]["payloads"] == ['{"password":"***","blob":"AAE=…(trimmed 52 bytes)…', "plain"]
+    assert result["response"]["payloads"] == ["reply"]
+    assert exchange.request.payloads[0] is secret
+    assert secret == original
+
+
+def test_payload_hook_returning_none_keeps_the_changed_copy_and_another_value_replaces_it():
+    def mask_in_place(value, _side):
+        value["pin"] = "***"
+
+    kept = _exchange(_side([{"pin": "1234", "a": 1}])).as_dict(payload=mask_in_place)
+    replaced = _exchange(_side([{"a": 1}])).as_dict(payload=lambda _value, _side: {"blob": b"\x00\x01", "n": (1, 2)})
+
+    assert kept["request"]["payloads"] == [{"pin": "***", "a": 1}]
+    # The returned value is made JSON-ready as the payload was: bytes as base64, tuples as lists.
+    assert replaced["request"]["payloads"] == [{"blob": "AAE=", "n": [1, 2]}]
+    json.dumps(replaced)
+
+
+def test_a_value_the_hook_returns_is_json_ready_as_in_typescript():
+    class Colour(Enum):
+        RED = "red"
+
+    class Point:
+        def __init__(self) -> None:
+            self.x = 1
+            self.when = date(2026, 12, 16)
+
+    def replace(_value, _side):
+        return {
+            "at": datetime(2026, 12, 16, 8, 30, tzinfo=timezone.utc),
+            "tags": {"a"},
+            "frozen": frozenset([2]),
+            "colour": Colour.RED,
+            "point": Point(),
+            "amount": Decimal("1.50"),
+        }
+
+    result = _exchange(_side([{"a": 1}])).as_dict(payload=replace)
+
+    assert result["request"]["payloads"] == [
+        {
+            "at": "2026-12-16T08:30:00+00:00",
+            "tags": ["a"],
+            "frozen": [2],
+            "colour": "red",
+            "point": {"x": 1, "when": "2026-12-16"},
+            "amount": "1.50",
+        }
+    ]
+    json.dumps(result)
+
+
+def test_a_container_that_holds_itself_is_copied_with_a_circular_marker():
+    payload: dict = {"name": "root", "children": []}
+    payload["children"].append({"parent": payload})
+    shared = {"x": 1}
+
+    def cyclic(_value, _side):
+        loop: list = [shared, shared]
+        loop.append(loop)
+        return loop
+
+    result = _exchange(_side([payload]), _side(["reply"])).as_dict(payload=lambda _value, _side: None)
+    hooked = _exchange(_side([1])).as_dict(payload=cyclic)
+
+    assert result["request"]["payloads"] == [{"name": "root", "children": [{"parent": "[Circular]"}]}]
+    # A container met twice outside itself is copied twice; only one inside itself is replaced.
+    assert hooked["request"]["payloads"] == [[{"x": 1}, {"x": 1}, "[Circular]"]]
+    json.dumps(result)
 
 
 def test_trim_keeps_payloads_within_the_limit_as_values():

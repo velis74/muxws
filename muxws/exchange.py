@@ -10,8 +10,9 @@ import time
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dt_time, timezone
 from decimal import Decimal
+from enum import Enum
 from typing import Any, Literal, TYPE_CHECKING
 
 from muxws.errors import StreamReset
@@ -21,6 +22,8 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle only matters to a type chec
 
 #: Called once per finished stream with its `Exchange`. The return value is ignored; a coroutine is not awaited.
 ExchangeHandler = Callable[["Exchange"], Any]
+
+_PayloadHook = Callable[[Any, Literal["request", "response"]], Any]
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -39,15 +42,22 @@ class ExchangeSide:
     trailers: dict[str, Any] | None
     #: Whether the side sent `end`.
     ended: bool
+    #: Payload bytes of the side's frames on the wire: what this peer wrote, or what it received.
+    bytes: int = 0
 
-    def _as_dict(self, trim_payload_size: int | None) -> dict[str, Any]:
+    def _as_dict(
+        self, name: Literal["request", "response"], trim_payload_size: int | None, hook: _PayloadHook | None
+    ) -> dict[str, Any]:
         payloads = [_plain(payload) for payload in self.payloads]
+        if hook is not None:
+            payloads = [_hooked(hook, payload, name) for payload in payloads]
         if trim_payload_size is not None:
             payloads = [_trimmed(payload, trim_payload_size) for payload in payloads]
         return {
             "headers": _plain(self.headers),
             "payloads": payloads,
             "payload_count": self.payload_count,
+            "bytes": self.bytes,
             "trailers": _plain(self.trailers),
             "ended": self.ended,
         }
@@ -82,13 +92,20 @@ class Exchange:
     #: Seconds from creation to the end of the stream.
     duration: float
 
-    def as_dict(self, trim_payload_size: int | None = None) -> dict[str, Any]:
+    def as_dict(
+        self,
+        trim_payload_size: int | None = None,
+        *,
+        payload: Callable[[Any, Literal["request", "response"]], Any] | None = None,
+    ) -> dict[str, Any]:
         """A new JSON-ready dict of the exchange; binary values become base64 strings.
 
-        With `trim_payload_size`, a payload whose compact JSON exceeds that many UTF-8 bytes is
-        replaced by a string of its first `trim_payload_size` bytes, cut back to a character boundary,
-        followed by `…(trimmed N bytes)…`. Headers and trailers are never trimmed. Raises `ValueError`
-        for a negative or non-integer limit.
+        `payload(value, side)` is called with a JSON-ready copy of each payload, before trimming. It may
+        change the copy in place and return None, which keeps the copy, or return the value the record
+        holds instead; binary values in that value become base64 strings too. With `trim_payload_size`,
+        a payload whose compact JSON exceeds that many UTF-8 bytes is replaced by a string of its first
+        `trim_payload_size` bytes, cut back to a character boundary, followed by `…(trimmed N bytes)…`.
+        Headers and trailers are never trimmed. Raises `ValueError` for a negative or non-integer limit.
         """
         if trim_payload_size is not None and (not _is_int(trim_payload_size) or trim_payload_size < 0):
             raise ValueError(f"trim_payload_size must be an integer >= 0 or None, not {trim_payload_size!r}")
@@ -99,8 +116,8 @@ class Exchange:
             "stream": self.stream,
             "opened_by": self.opened_by,
             "oneway": self.oneway,
-            "request": self.request._as_dict(trim_payload_size),
-            "response": self.response._as_dict(trim_payload_size),
+            "request": self.request._as_dict("request", trim_payload_size, payload),
+            "response": self.response._as_dict("response", trim_payload_size, payload),
             "outcome": self.outcome,
             "reset_by": self.reset_by,
             "code": self.code,
@@ -120,13 +137,15 @@ def checked_max_payloads(max_payloads: int | None) -> int | None:
 class SideRecord:
     """The live record of one side of a stream. Payloads are kept by reference, up to `limit`."""
 
-    __slots__ = ("count", "ended", "headers", "limit", "payloads", "trailers")
+    __slots__ = ("count", "ended", "headers", "limit", "payloads", "size", "trailers")
 
     def __init__(self, limit: int | None) -> None:
         self.limit = limit
         self.headers: dict[str, Any] | None = None
         self.payloads: list[Any] = []
         self.count = 0
+        #: Payload bytes of the side's frames, added by the peer as it writes or receives them.
+        self.size = 0
         self.trailers: dict[str, Any] | None = None
         self.ended = False
 
@@ -137,13 +156,23 @@ class SideRecord:
 
     def frozen(self, limit: int | None) -> ExchangeSide:
         payloads = self.payloads if limit is None else self.payloads[:limit]
-        return ExchangeSide(self.headers, tuple(payloads), self.count, self.trailers, self.ended)
+        return ExchangeSide(self.headers, tuple(payloads), self.count, self.trailers, self.ended, self.size)
 
 
 class ExchangeRecorder:
     """The live record of one stream, from its creation until it leaves the peer's stream table."""
 
-    __slots__ = ("conn", "first_response", "request", "reset_by", "response", "started", "started_at")
+    __slots__ = (
+        "conn",
+        "ended_at",
+        "first_response",
+        "request",
+        "reset_by",
+        "response",
+        "started",
+        "started_at",
+        "unwritten",
+    )
 
     def __init__(self, conn: str, limit: int | None) -> None:
         self.conn = conn
@@ -152,8 +181,12 @@ class ExchangeRecorder:
         self.request = SideRecord(limit)
         self.response = SideRecord(limit)
         self.first_response: float | None = None
+        #: Monotonic time at which the stream left the peer's stream table; None while it is live.
+        self.ended_at: float | None = None
         #: "local" or "remote" for a reset, None for a socket loss; read only when the stream was reset.
         self.reset_by: str | None = "local"
+        #: Whether the connection ended before every frame this peer queued on the stream was written.
+        self.unwritten = False
 
     def side(self, opener: bool) -> SideRecord:
         """The opener's side (`request`) when `opener` is true, else the answerer's (`response`)."""
@@ -177,6 +210,8 @@ class ExchangeRecorder:
                 reset_by = self.reset_by
                 code = int(cause.code)
                 reason = cause.reason
+        elif self.unwritten:
+            outcome = "lost"
         return Exchange(
             conn=self.conn,
             stream=stream.id,
@@ -202,15 +237,55 @@ def _milliseconds(seconds: float | None) -> float | None:
     return None if seconds is None else round(seconds * 1000, 3)
 
 
-def _plain(value: Any) -> Any:
-    """A copy of `value` with every binary value as a base64 string and every tuple as a list."""
+#: Takes the place of a container that holds itself, directly or deeper, in a JSON-ready copy.
+_CIRCULAR = "[Circular]"
+
+
+def _plain(value: Any, path: set[int] | None = None) -> Any:
+    """A JSON-ready deep copy of `value` that shares no container with it.
+
+    Binary values become base64 strings, tuples, sets and frozensets lists, `datetime`, `date` and
+    `time` their `isoformat()`, an `Enum` member its value. Any other object becomes a dict of its
+    `__dict__`, else `str(value)`. A container met again inside itself becomes `"[Circular]"`.
+    """
+    if value is None or isinstance(value, (str, int, float)):
+        return value
     if isinstance(value, (bytes, bytearray, memoryview)):
         return base64.b64encode(bytes(value)).decode("ascii")
-    if isinstance(value, Mapping):
-        return {_plain(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
+    if isinstance(value, (datetime, date, dt_time)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _plain(value.value, path)
+    if path is None:
+        path = set()
+    if id(value) in path:
+        return _CIRCULAR
+    path.add(id(value))
+    try:
+        if isinstance(value, Mapping):
+            return {_plain_key(key): _plain(item, path) for key, item in value.items()}
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [_plain(item, path) for item in value]
+        attributes = getattr(value, "__dict__", None)
+        if isinstance(attributes, dict):
+            return {key: _plain(item, path) for key, item in attributes.items()}
+        return str(value)
+    finally:
+        path.discard(id(value))
+
+
+def _plain_key(key: Any) -> Any:
+    """A JSON-ready dict key: a string, number, bool or None as it is, any other key as `_plain` writes it, as text."""
+    if key is None or isinstance(key, (str, int, float)):
+        return key
+    plain = _plain(key)
+    return plain if isinstance(plain, str) else str(plain)
+
+
+def _hooked(hook: _PayloadHook, value: Any, name: Literal["request", "response"]) -> Any:
+    """The hook's result for `value`: `value` itself, changed in place, when the hook returns None."""
+    result = hook(value, name)
+    return value if result is None else _plain(result)
 
 
 def _json_text(value: Any, active: set[int]) -> str:

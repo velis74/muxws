@@ -1131,13 +1131,15 @@ await dialer.close({ drainMs: 100 });
 
 ## `peer.on_exchange()` (Python)
 
-Register an exchange observer. It is called once for every stream of the peer when the stream ends,
-with an [`Exchange`](/api/types#exchange): what each side sent, how the stream ended and
-how long it took. Payloads are the logical values, reassembled and decoded, never fragments.
+Register an exchange observer. It is called once for every stream of the peer when the stream ends and
+the frames this peer queued on it have been written or dropped, with an [`Exchange`](/api/types#exchange):
+what each side sent, how the stream ended and how long it took. Payloads are the logical values, reassembled
+and decoded, never fragments.
 
 It fires on every close path: both sides ended (`"ok"`), either side reset the stream, a refusal and a
-handler error included (`"reset"`), or the connection ended first (`"lost"`). A `notify()` stream fires
-when its `open` is enqueued; a remote `oneway` stream fires when its handler returns or raises, or at
+handler error included (`"reset"`), or the connection ended first (`"lost"`), also before the frames this
+peer queued on a stream were written. A `notify()` stream fires when its `open` is written, or as `"lost"`
+when the connection ends before; a remote `oneway` stream fires when its handler returns or raises, or at
 once when it is dropped for a missing handler or a sent `goaway`. An `open` that gets no stream fires
 nothing: an `open` refused, or a `oneway` open dropped, at the concurrency limit.
 
@@ -1159,7 +1161,7 @@ def on_exchange(
 | Name | Type | Default | What it does |
 |---|---|---|---|
 | `handler` | `Callable[[Exchange], Any]` | required | Called `(exchange)`, synchronously on the event loop, once per finished stream, in registration order. Its return value is ignored; a coroutine it returns (an `async def` handler) is closed without running and logged as an error under `muxws.frames`. Isolated: an exception from it is logged under `muxws.frames` like an `on_frame` handler error, the remaining handlers run, and the stream and the connection are not affected. |
-| `max_payloads` | `int \| None` | `100` | Payloads per side this handler receives: the first `max_payloads`. `None` is unlimited, `0` timing and outcome only. The peer records per side up to the largest limit among the handlers registered when a stream is created, so a handler registered later with a larger limit receives what was recorded. `payload_count` counts every payload regardless. |
+| `max_payloads` | `int \| None` | `100` | Payloads per side this handler receives: the first `max_payloads`. `None` is unlimited, `0` timing and outcome only. The peer records per side up to the largest limit among the handlers registered when a stream is created, so a handler registered later with a larger limit receives what was recorded. `payload_count` and `bytes` count every payload regardless of the limit. |
 
 ### Return
 

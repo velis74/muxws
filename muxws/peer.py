@@ -25,7 +25,7 @@ from muxws.errors import (
     StreamReset,
     StreamTimeout,
 )
-from muxws.exchange import checked_max_payloads, Exchange, ExchangeHandler, ExchangeRecorder
+from muxws.exchange import checked_max_payloads, Exchange, ExchangeHandler, ExchangeRecorder, SideRecord
 from muxws.fragment import encoded_length, MAX_FRAME_BYTES
 from muxws.frames import ABSENT, Frame
 from muxws.lifecycle import GoawayState, MAX_STREAM_ID, new_nonce, PingRegistry
@@ -132,6 +132,8 @@ class Peer:
         self._exchange_handlers: list[tuple[ExchangeHandler, int | None]] = []
         #: The largest `max_payloads` among `_exchange_handlers`; None when one of them is unlimited.
         self._exchange_limit: int | None = 0
+        #: Closed streams whose exchange waits for their queued frames to be written or dropped, by id.
+        self._pending_exchanges: dict[int, tuple[Stream, ExchangeRecorder]] = {}
         #: Keyed by one token per registration: a function registered twice is two registrations, and
         #: each unregister function removes only its own. `_adopt_socket` does not clear them; they
         #: belong to the `Peer`, not to its connection (WSM-API-026).
@@ -472,8 +474,14 @@ class Peer:
                     await self._socket.send_bytes(encoded)  # type: ignore[arg-type]
                 else:
                     await self._socket.send_text(encoded)  # type: ignore[arg-type]
+                # Exchange bookkeeping only while a handler is registered or an exchange waits.
+                recording = frame.stream is not None and bool(self._exchange_handlers or self._pending_exchanges)
+                if recording:
+                    self._count_written(frame)
                 # Fragment n+1 is sliced after fragment n has reached the socket (WSM-FRG-018).
                 self._writer.advance(frame.stream if frame.stream is not None else CONNECTION_LANE)
+                if recording:
+                    self._release_exchange(frame.stream)  # type: ignore[arg-type]
                 # One event-loop turn per frame (WSM-INV-004): neither `next_frame()` nor a socket with
                 # buffer space suspends, so without it other streams' frames would not interleave.
                 await asyncio.sleep(0)
@@ -825,6 +833,7 @@ class Peer:
             record = stream._exchange = ExchangeRecorder(self.id, self._exchange_limit)
             record.request.headers = frame.headers
             record.request.ended = stream.state is StreamState.HALF_CLOSED_REMOTE
+            record.request.size += self._payload_bytes(frame)
         if stream.state is StreamState.HALF_CLOSED_REMOTE:
             stream._opened_with_end()
         self._streams[stream_id] = stream
@@ -852,6 +861,8 @@ class Peer:
 
     async def _continue_open(self, stream: Stream, frame: Frame) -> bool:
         """A later fragment of an opening payload: not a second open (WSM-STM-031)."""
+        if stream._exchange is not None:
+            stream._exchange.request.size += self._payload_bytes(frame)
         if not await self._within_payload_cap(stream, frame):
             return True
         payload = await self._reassemble(stream, frame)
@@ -1029,6 +1040,9 @@ class Peer:
         if answer:
             self._intercept_incoming(stream, stream.reply_headers)
 
+        if stream._exchange is not None:
+            stream._exchange.side(not stream.local).size += self._payload_bytes(frame)
+
         if stream._assembler.in_progress and frame.fragment is None:
             await self._reset_stream(
                 stream, ResetCode.PROTOCOL_ERROR, "non-fragment frame mid-reassembly (WSM-FRG-033)"
@@ -1191,6 +1205,8 @@ class Peer:
                 await asyncio.wait_for(self._writer_task, 1.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 self._writer_task.cancel()
+        # Nothing more is written, so no exchange waits for its frames.
+        self._release_all_exchanges()
 
     def _die(self, cause: ConnectionClosed, *, notify: bool = True) -> None:
         """Socket death: every live stream fails with `ConnectionLost`, then `on_close` handlers run.
@@ -1210,6 +1226,7 @@ class Peer:
         self._ping_started.clear()
         # Nothing is held for a next socket (WSM-RCN-042).
         self._writer.discard_all()
+        self._release_all_exchanges()
         for stream in list(self._streams.values()):
             stream._fail(
                 ConnectionLost(f"connection closed: {cause.reason or cause}", stream_id=stream.id),
@@ -1293,17 +1310,67 @@ class Peer:
     def _forget(self, stream: Stream) -> None:
         """Remove a closed stream from the live map and report its exchange (WSM-STM-001, WSM-OBS-004).
 
-        No state is kept per closed stream.
+        No state is kept per closed stream. The exchange is reported once the stream's queued frames
+        are written or dropped, so its `bytes` include them (WSM-OBS-012).
         """
         self._streams.pop(stream.id, None)
         record = stream._exchange
         if record is not None:
             stream._exchange = None
+            record.ended_at = time.monotonic()
+            self._pending_exchanges[stream.id] = (stream, record)
+            self._release_exchange(stream.id)
+
+    def _release_exchange(self, stream_id: int) -> None:
+        """Report the exchange of closed stream `stream_id` once the writer holds none of its frames."""
+        if stream_id in self._pending_exchanges and not self._writer.has_work(stream_id):
+            self._fire_exchange(*self._pending_exchanges.pop(stream_id))
+
+    def _release_all_exchanges(self) -> None:
+        """Report every waiting exchange as lost: the writer has dropped or will not write their frames."""
+        while self._pending_exchanges:
+            stream, record = self._pending_exchanges.pop(next(iter(self._pending_exchanges)))
+            record.unwritten = True
             self._fire_exchange(stream, record)
+
+    def _recording_side(self, stream_id: int) -> SideRecord | None:
+        """The record of what this peer sends on `stream_id`; None when the stream is not recorded."""
+        stream = self._streams.get(stream_id)
+        record = stream._exchange if stream is not None else None
+        if record is None:
+            pending = self._pending_exchanges.get(stream_id)
+            if pending is None:
+                return None
+            stream, record = pending
+        return record.side(stream.local)  # type: ignore[union-attr]
+
+    def _count_written(self, frame: Frame) -> None:
+        """Add the payload bytes of a written `open` or `data` frame to its stream's record."""
+        if frame.type not in ("open", "data"):
+            return
+        side = self._recording_side(frame.stream)  # type: ignore[arg-type]
+        if side is not None:
+            side.size += self._payload_bytes(frame)
+
+    def _payload_bytes(self, frame: Frame) -> int:
+        """Payload bytes of an `open` or `data` frame (WSM-OBS-012).
+
+        A fragment's own length; a whole payload, which fits in one frame, encoded again with
+        `encode_payload`. A payload `encode_payload` cannot encode counts 0: counting never fails the
+        read or write loop.
+        """
+        if frame.fragment is not None:
+            return encoded_length(frame.fragment)
+        if frame.payload is ABSENT:
+            return 0
+        try:
+            return encoded_length(self._codec.encode_payload(frame.payload))
+        except Exception:  # noqa: BLE001 - e.g. a decoded NaN or lone surrogate the codec does not encode
+            return 0
 
     def _fire_exchange(self, stream: Stream, record: ExchangeRecorder) -> None:
         """Call every `on_exchange` handler with the stream's exchange, cut to the handler's `max_payloads`."""
-        ended_at = time.monotonic()
+        ended_at = record.ended_at if record.ended_at is not None else time.monotonic()
         built: dict[int | None, Exchange] = {}
         for handler, limit in list(self._exchange_handlers):
             exchange = built.get(limit)

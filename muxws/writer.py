@@ -154,6 +154,11 @@ class Writer:
         queue = self._queues.get(stream_id)
         return len(queue) if queue else 0
 
+    def has_work(self, stream_id: int) -> bool:
+        """Whether the stream's lane holds a frame or fragment not yet handed to the socket."""
+        queue = self._queues.get(stream_id)
+        return queue is not None and queue.has_work
+
     def prepared_depth_of(self, stream_id: int) -> int:
         queue = self._queues.get(stream_id)
         return queue.prepared_depth if queue else 0

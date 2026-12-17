@@ -426,6 +426,8 @@ export class Peer {
   private readonly errorHandlers: ((error: unknown, stream: Stream | null) => void)[] = [];
 
   private readonly exchangeHandlers: { handler: (exchange: Exchange) => void; maxPayloads: number | null }[] = [];
+  /** Closed streams whose exchange waits for their queued frames to be written or dropped, by id. */
+  private readonly pendingExchanges = new Map<number, { stream: Stream; recorder: ExchangeRecorder }>();
 
   /**
    * Keyed by one symbol per registration, so a function registered twice is two registrations and
@@ -934,8 +936,15 @@ export class Peer {
         } else {
           await this.socket.sendText(encoded as string);
         }
+        // Exchange bookkeeping only while a handler is registered or an exchange waits.
+        const recording =
+          frame.stream !== null &&
+          frame.stream !== undefined &&
+          (this.exchangeHandlers.length > 0 || this.pendingExchanges.size > 0);
+        if (recording) this.countWritten(frame);
         // Fragment n+1 is sliced only after fragment n has been passed to the socket (WSM-FRG-018).
         this.writer.advance(frame.stream ?? CONNECTION_LANE);
+        if (recording) this.releaseExchange(frame.stream as number);
         // One macrotask turn, so other producers can enqueue; see `yieldToOtherTasks` (WSM-INV-004).
         await yieldToOtherTasks();
       } catch (error) {
@@ -1334,6 +1343,7 @@ export class Peer {
     stream.recorder = this.newRecorder();
     if (stream.recorder !== null) {
       stream.recorder.remote.headers = frame.headers ?? null;
+      stream.recorder.remote.bytes += this.payloadBytes(frame);
       if (stream.state === StreamState.HALF_CLOSED_REMOTE) stream.recorder.remote.end(null);
     }
     if (stream.state === StreamState.HALF_CLOSED_REMOTE) stream.openedWithEnd();
@@ -1382,6 +1392,7 @@ export class Peer {
 
   /** Handle a later fragment of an opening payload; it is not a second open (WSM-STM-031). */
   private continueOpen(stream: Stream, frame: Frame): boolean {
+    if (stream.recorder !== null) stream.recorder.remote.bytes += this.payloadBytes(frame);
     if (!this.withinPayloadCap(stream, frame)) return true;
     const payload = this.reassemble(stream, frame);
     if (isAbsent(payload)) return true;
@@ -1592,6 +1603,8 @@ export class Peer {
     }
     if (answer) this.interceptIncoming(stream, stream.replyHeaders);
 
+    if (stream.recorder !== null) stream.recorder.remote.bytes += this.payloadBytes(frame);
+
     if (stream.assembler.inProgress && !hasFragment(frame)) {
       this.resetStream(stream, ResetCode.PROTOCOL_ERROR, 'non-fragment frame mid-reassembly (WSM-FRG-033)');
       return true;
@@ -1774,6 +1787,8 @@ export class Peer {
     // JavaScript cannot cancel a task waiting in `await socket.sendText()`. The flag replaces
     // Python's `task.cancel()`: the loop returns instead of sending further frames.
     this.writerStopped = true;
+    // Nothing more is written, so no exchange waits for its frames.
+    this.releaseAllExchanges();
   }
 
   /**
@@ -1790,6 +1805,7 @@ export class Peer {
     // Reject outstanding pings; no pong can arrive.
     this.pings.failAll(cause);
     this.writer.discardAll();
+    this.releaseAllExchanges();
     this.pingStarted.clear();
 
     const detail = cause.reason || errorMessage(cause);
@@ -1871,12 +1887,64 @@ export class Peer {
     }
   }
 
-  /** @internal Drop a closed stream. No state is retained per closed stream (WSM-STM-001). */
+  /**
+   * @internal Drop a closed stream. No state is retained per closed stream (WSM-STM-001). Its exchange is reported
+   * once the stream's queued frames are written or dropped, so its `bytes` include them (WSM-OBS-012).
+   */
   forget(stream: Stream): void {
     this.liveStreams.delete(stream.id);
     const recorder = stream.recorder;
     if (recorder === null) return;
     stream.recorder = null;
+    recorder.endedMs = globalThis.performance.now();
+    this.pendingExchanges.set(stream.id, { stream, recorder });
+    this.releaseExchange(stream.id);
+  }
+
+  /** Report the exchange of closed stream `streamId` once the writer holds none of its frames. */
+  private releaseExchange(streamId: number): void {
+    const pending = this.pendingExchanges.get(streamId);
+    if (pending === undefined || this.writer.hasWork(streamId)) return;
+    this.pendingExchanges.delete(streamId);
+    this.fireExchange(pending.stream, pending.recorder);
+  }
+
+  /** Report every waiting exchange as lost: the writer has dropped or will not write their frames. */
+  private releaseAllExchanges(): void {
+    for (const [streamId, pending] of [...this.pendingExchanges]) {
+      this.pendingExchanges.delete(streamId);
+      pending.recorder.unwritten = true;
+      this.fireExchange(pending.stream, pending.recorder);
+    }
+  }
+
+  /** Add the payload bytes of a written `open` or `data` frame to its stream's record. */
+  private countWritten(frame: Frame): void {
+    if (frame.type !== 'open' && frame.type !== 'data') return;
+    const streamId = frame.stream as number;
+    const live = this.liveStreams.get(streamId);
+    const recorder = live?.recorder ?? this.pendingExchanges.get(streamId)?.recorder ?? null;
+    if (recorder !== null) recorder.local.bytes += this.payloadBytes(frame);
+  }
+
+  /**
+   * Payload bytes of an `open` or `data` frame (WSM-OBS-012): a fragment's own length; a whole payload, which fits
+   * in one frame, encoded again with `encodePayload`. A payload `encodePayload` cannot encode counts 0: counting
+   * never fails the read or write loop.
+   */
+  private payloadBytes(frame: Frame): number {
+    if (hasFragment(frame)) return encodedLength(frame.fragment as string | ArrayBuffer);
+    const payload = payloadOf(frame);
+    if (isAbsent(payload)) return 0;
+    try {
+      return encodedLength(this.codec.encodePayload(payload));
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Call every `onExchange` handler with the closed stream's exchange. */
+  private fireExchange(stream: Stream, recorder: ExchangeRecorder): void {
     const exchange = recorder.finish(stream);
     // Every handler registered now, including those registered after the stream was created.
     const calls = this.exchangeHandlers.map(({ handler, maxPayloads }) => () => {
